@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 环境与密钥（绝不能提交）
+.env
+.env.local
+*.pem
+*.key
+
+# 测试与覆盖率
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.lint_cache/
+
+# RepoPilot 运行时产物
+.repopilot/
+workspaces/
+*.traj.json
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# WorkBuddy 工具数据（项目记忆等），非项目源码
+.workbuddy/

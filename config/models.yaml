@@ -1,0 +1,179 @@
+# RepoPilot 模型配置
+#
+# 密钥不在本文件。API Key 只从环境变量读取（见 api_key_env）。
+# 价格来源：千问 AI 平台官方定价页 https://platform.qianwenai.com/pricing/api
+#          （华北2·北京，按量付费原价，2026-12-04 核实）
+# 规格来源：百炼模型广场 qwen3.7-flash 详情页 + 官方文档。
+# ⚠️ 价格会变动。变更后必须同步更新本文件与 docs/ARCHITECTURE.md §10。
+
+providers:
+  bailian:
+    protocol: openai_compatible
+    # 华北2（北京）。每个地域有独立的接入域名、API Key 与模型列表，不能跨地域混用。
+    # 官方建议迁移到业务空间专属域名：
+    #   https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key_env: DASHSCOPE_API_KEY
+    timeout_connect_s: 10
+    timeout_read_s: 120
+
+# 目标模型
+models:
+  qwen3.7-flash:
+    provider: bailian
+    model_id: qwen3.7-flash
+    # 可复现场景（评测/合规）改用快照 ID：qwen3.7-flash-2026-07-15
+    snapshot_id: qwen3.7-flash-2026-07-15
+
+    # ---- 上下文与输出限制 ----
+    context_window: 1000000
+    max_input_tokens: 991808          # 非思考模式
+    max_output_tokens: 131072
+    max_input_thinking: 983616        # 思考模式
+    max_output_thinking: 131072       # 思考模式（含思维链）
+    max_thinking_tokens: 262144       # 思维链上限
+
+    # ---- 阶梯计价（⚠️ 核心约束：按单次请求的输入 token 数分档）----
+    # 输入与输出同档；思考与非思考同价，思维链 token 计入输出。
+    # 数据来源：https://platform.qianwenai.com/pricing/api
+    pricing_tiers:
+      - max_input_tokens: 32000
+        input: 0.2
+        output: 0.8
+        cache_hit_input: 0.04
+      - max_input_tokens: 256000
+        input: 0.6
+        output: 2.4
+        cache_hit_input: 0.12
+      - max_input_tokens: 1000000
+        input: 1.2
+        output: 4.8
+        cache_hit_input: 0.24
+
+    # 显式缓存（与隐式缓存命中价不同；显式创建需额外付费）
+    explicit_cache:
+      create: 0.25
+      read: 0.02
+
+    # Batch 异步推理：实时推理的 50%。缓存折扣与批量折扣不可同时生效。
+    batch_discount_ratio: 0.5
+
+    # ---- 官方默认参数（不要在代码里另设默认值，以本文件为准）----
+    defaults:
+      enable_thinking: true           # 默认开启；OpenAI 兼容接口需经 extra_body 传递
+      preserve_thinking: true
+      # 注意：官方明确不要同时设置 reasoning_effort 和 thinking_budget
+      temperature_thinking: 1.0
+      top_p_thinking: 0.95
+      temperature: 0.7
+      top_p: 0.8
+
+    capabilities:
+      function_calling: true
+      parallel_tool_calls: true
+      structured_output: true         # JSON Object / JSON Schema
+      context_cache: true             # 显式 + 隐式
+      batch: true
+      streaming: true
+      # 多模态输入（图片/视频）本项目不使用，列出仅为说明规格
+      vision_input: true
+
+    limits:
+      # [待核实: 账户层级相关，需在百炼控制台确认实际配额]
+      tpm: null
+      rpm: null
+
+# ---- 备选模型（仅供切换，不作为默认）----
+# 切换方式：修改 default_model，或在任务 config 中指定 model。
+# 业务代码只依赖 LLMClient 协议，不出现任何模型名字面量。
+alternative_models:
+  qwen4-max:
+    provider: bailian
+    model_id: qwen4-max
+    note: "能力最强但贵 48x（≤32k 档对比）。仅在 qwen3.7-flash 修复质量不达标时启用。"
+    context_window: 1000000
+    max_input_tokens: 991808
+    max_output_tokens: 131072
+    pricing_flat:                     # 无阶梯
+      input: 10.0
+      output: 30.0
+      cache_hit_input: 0.5
+    capabilities:
+      function_calling: true
+      parallel_tool_calls: true
+      structured_output: true
+      context_cache: true
+
+  qwen3.8-flash:
+    provider: bailian
+    model_id: qwen3.8-flash
+    note: "无阶梯计价（价格可预测），官方称能力比 3.7 更新。全区间略贵于 3.7-flash。"
+    context_window: 1000000
+    max_input_tokens: 991808
+    max_output_tokens: 131072
+    pricing_flat:
+      input: 0.8
+      output: 2.7
+      cache_hit_input: 0.1
+
+default_model: qwen3.7-flash
+
+# ---- 阶段级覆盖 ----
+# 思考模式对成本的影响在 flash 上远小于 max（因单价低 48x），
+# 因此策略从"省钱"改为"质量优先"：plan/fix 开思考，其余关闭以降低延迟。
+phase_overrides:
+  prepare:
+    enable_thinking: false
+  explore:
+    enable_thinking: false           # 纯检索决策不需要长思维链
+  plan:
+    enable_thinking: true            # 修复计划是最高杠杆决策
+  fix:
+    enable_thinking: true            # 改代码错误代价最高
+  verify:
+    enable_thinking: false
+  report:
+    enable_thinking: false
+
+# ---- 成本护栏（三级，缺一不可）----
+budget:
+  # 守住 32k 档时单任务仅 ¥0.05~0.35；失守 32k（in≈60k）时 ¥1.0~2.9。
+  # 默认值按"失守场景 70 步"的 1.6x 余量设定。
+  task_default_cny: 5.0
+  task_hard_limit_cny: 10.0
+  daily_limit_cny: 100.0             # 全局日预算；80% 告警，100% 熔断到只读诊断
+  max_concurrent_tasks: 3
+  # 越档告警：单次调用输入超过此值时记录告警事件（用于监控上下文裁剪失效）
+  tier_breach_warn_input_tokens: 32000
+
+# ---- 重试策略：只重试幂等的临时性失败 ----
+retry:
+  max_attempts: 3
+  backoff_initial_s: 1.0
+  backoff_max_s: 10.0
+  jitter: true
+  retry_on: [429, 500, 502, 503, 504, timeout, connection_error]
+  never_retry_on: [400, 401, 403, 404, 422]
+
+# ---- 上下文预算 ----
+# ⚠️ 核心约束：qwen3.7-flash 按输入 token 数分档计价，32k 是断崖。
+#    输入从 32,000 涨到 33,000（+3%），成本涨约 3.1 倍。
+#    因此上下文裁剪的目标不是"避免超 1M"，而是"死守 32k"。
+context:
+  # 档位边界是 32,000。本值是**发送前**的硬上限，与档位边界留 2k 缓冲。
+  input_soft_limit_tokens: 30000
+  # 超过此值强制触发历史裁剪（在越档前主动裁剪，而非越档后补救）
+  trim_trigger_tokens: 26000
+  # 预算分配，合计必须 ≤ input_soft_limit_tokens（由 config.py 启动期校验）
+  allocation:
+    fixed_prefix_tokens: 5500        # system prompt + 工具 schema（逐轮字节不变）
+    repo_summary_tokens: 5500        # RepoMap 精简版
+    history_tokens: 12000            # 裁剪后的历史消息
+    dynamic_tokens: 4000             # 本轮工具结果
+    safety_margin_tokens: 3000       # tokenizer 估算误差余量
+  # 工具输出截断上限（字符）
+  tool_output_max_chars: 3000
+  # 历史裁剪：保留最近 N 条 observation，旧的折叠为单行；永不删第一条
+  keep_last_observations: 5
+  # 单文件读取上限（行）
+  read_file_max_lines: 150

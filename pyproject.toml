@@ -1,0 +1,145 @@
+[project]
+name = "repopilot"
+version = "0.1.0"
+description = "仓库级代码理解、问题诊断与自动修复 Agent"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+dependencies = [
+    "pydantic>=2.9,<3.0",
+    "pydantic-settings>=2.6,<3.0",
+    "structlog>=24.4,<25.0",
+    "openai>=1.60,<2.0",
+    "tenacity>=9.0,<10.0",
+    "gitpython>=3.1.43,<4.0",
+    "pyyaml>=6.0.2,<7.0",
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.32,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<9.0",
+    "pytest-asyncio>=0.24,<1.0",
+    "pytest-cov>=6.0,<7.0",
+    "ruff>=0.8,<1.0",
+    "mypy>=1.13,<2.0",
+    "import-linter>=2.1,<3.0",
+    "types-pyyaml>=6.0.12,<7.0",
+]
+
+[project.scripts]
+repopilot = "repopilot.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/repopilot"]
+
+# ---------------------------------------------------------------- Ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "C4",   # flake8-comprehensions
+    "UP",   # pyupgrade
+    "N",    # pep8-naming
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific
+    "ASYNC",# flake8-async
+    "S",    # flake8-bandit（安全）
+    "PTH",  # flake8-use-pathlib
+    "T20",  # flake8-print（禁止 print）
+    "ANN",  # flake8-annotations
+]
+ignore = [
+    "E501",    # 行长由 formatter 处理
+    "ANN401",  # 允许 Any（协议与事件 payload 需要）
+    "S101",    # 允许 assert（测试与内部不变式）
+    # RUF001/002/003 禁止「易混淆字符」，设计目标是英文源码中的全角/同形字符。
+    # 本项目文档与注释使用中文，全角标点（，。：；（））是正常用法，
+    # 开启这三条会让每个中文注释都报错——这是规则误用，不是代码问题。
+    "RUF001",
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN", "S", "T20"]
+"src/repopilot/cli.py" = ["T20"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["repopilot"]
+
+# ---------------------------------------------------------------- Mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+no_implicit_reexport = true
+show_error_codes = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["git.*", "yaml.*"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------- Pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+]
+markers = [
+    "integration: 需要真实外部依赖（真实 Git 仓库、真实模型端点）",
+    "slow: 耗时较长的测试",
+]
+
+# ---------------------------------------------------------------- import-linter
+# 分层依赖方向严格单向：api → orchestrator → runtime → tools → workspace → infra
+# 任何反向 import 都会在 CI 被阻断。
+[tool.importlinter]
+root_package = "repopilot"
+
+[[tool.importlinter.contracts]]
+name = "分层架构依赖方向"
+type = "layers"
+layers = [
+    "repopilot.api",
+    "repopilot.orchestrator",
+    "repopilot.runtime",
+    "repopilot.tools",
+    "repopilot.context",
+    "repopilot.workspace",
+    "repopilot.llm",
+    "repopilot.infra",
+    "repopilot.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "底层模块不得依赖上层"
+type = "forbidden"
+source_modules = ["repopilot.domain", "repopilot.infra"]
+forbidden_modules = [
+    "repopilot.api",
+    "repopilot.orchestrator",
+    "repopilot.runtime",
+    "repopilot.tools",
+]
