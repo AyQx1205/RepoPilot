@@ -40,40 +40,14 @@ from repopilot.config import ModelsConfig, ModelSpec, ProviderSpec
 from repopilot.domain.types import CostRecord, TokenUsage
 from repopilot.exceptions import ModelError
 from repopilot.llm.base import LLMRequest, LLMResponse, Message, ToolCall
+from repopilot.llm.tokens import estimate_tokens
 from repopilot.logging import get_logger
 
+# ``estimate_tokens`` 从本模块移到了 ``llm.tokens``（无 SDK 依赖，供 context 层复用），
+# 这里保留导出以兼容既有调用点。
 __all__ = ["OpenAICompatibleClient", "estimate_tokens"]
 
 logger = get_logger(__name__)
-
-# 粗略 token 估算系数。中文约 1 字 ≈ 1 token，英文约 4 字符 ≈ 1 token。
-# 这不是精确值——精确计数需要 tokenizer（引入额外依赖），
-# 因此预算检查必须留安全余量（配置中 safety_margin_tokens）。
-_ASCII_CHARS_PER_TOKEN = 4.0
-_CJK_CHARS_PER_TOKEN = 1.0
-
-
-def estimate_tokens(text: str) -> int:
-    """估算文本 token 数（保守偏高）。
-
-    为什么需要估算而不是精确计数：
-    - 精确计数需要 tiktoken / 供应商 tokenizer，增加依赖且各模型不同。
-    - 我们的用途是**预算守卫**（是否接近 32k 档位边界），不需要精确。
-    - 故意偏高估算：宁可提前裁剪，也不要越档付 3 倍成本。
-
-    精度说明：实际误差约 ±20%，因此配置中 ``safety_margin_tokens=3000``
-    覆盖了估算误差。
-    """
-    if not text:
-        return 0
-    ascii_chars = 0
-    cjk_chars = 0
-    for ch in text:
-        if ord(ch) < 128:
-            ascii_chars += 1
-        else:
-            cjk_chars += 1
-    return int(ascii_chars / _ASCII_CHARS_PER_TOKEN + cjk_chars / _CJK_CHARS_PER_TOKEN) + 1
 
 
 def estimate_request_input_tokens(request: LLMRequest) -> int:

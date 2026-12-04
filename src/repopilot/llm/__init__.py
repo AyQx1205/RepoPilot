@@ -17,8 +17,8 @@ from repopilot.llm.openai_compatible import (
     OpenAICompatibleClient,
     build_messages,
     estimate_request_input_tokens,
-    estimate_tokens,
 )
+from repopilot.llm.tokens import estimate_tokens
 
 __all__ = [
     "LLMClient",
