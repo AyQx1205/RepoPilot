@@ -78,6 +78,9 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["ANN", "S", "T20"]
 "src/repopilot/cli.py" = ["T20"]
+# scripts/ 下的 CLI：stdout 是「交付物」本身（Markdown 报告 / 判定结论），
+# 不是调试打印。禁止 print 是为了防止日志污染 stdout，CLI 恰恰相反。
+"scripts/**" = ["T20"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["repopilot"]
@@ -113,8 +116,11 @@ markers = [
 ]
 
 # ---------------------------------------------------------------- import-linter
-# 分层依赖方向严格单向：api → orchestrator → runtime → tools → workspace → infra
-# 任何反向 import 都会在 CI 被阻断。
+# 分层依赖方向严格单向，任何反向 import 都会在 CI 被阻断。
+#
+# 注意：``repopilot.infra`` 在 Phase 3（异步任务系统）才落地，
+# 因此当前 lint-imports 会报 "Missing layer"——这是预期状态，不是契约写错。
+# 在它落地前用 tests 里的 AST 检查脚本替代（见 DEVELOPMENT_PLAN 步骤 1.9）。
 [tool.importlinter]
 root_package = "repopilot"
 
@@ -122,6 +128,10 @@ root_package = "repopilot"
 name = "分层架构依赖方向"
 type = "layers"
 layers = [
+    # eval 最靠上：它驱动整条流水线来评测，是「使用者」而非「被依赖者」。
+    # 放在 api 之上是为了让 eval 能自由依赖 orchestrator/context/llm，
+    # 同时没有任何生产模块可以依赖 eval。
+    "repopilot.eval",
     "repopilot.api",
     "repopilot.orchestrator",
     "repopilot.runtime",
@@ -143,3 +153,21 @@ forbidden_modules = [
     "repopilot.runtime",
     "repopilot.tools",
 ]
+
+# 评测代码不得被生产路径引用：eval 只「调用」流水线，
+# 流水线反向 import eval 会让生产代码带上评测副作用。
+[[tool.importlinter.contracts]]
+name = "生产模块不得依赖评测模块"
+type = "forbidden"
+source_modules = [
+    "repopilot.api",
+    "repopilot.orchestrator",
+    "repopilot.runtime",
+    "repopilot.tools",
+    "repopilot.context",
+    "repopilot.workspace",
+    "repopilot.llm",
+    "repopilot.infra",
+    "repopilot.domain",
+]
+forbidden_modules = ["repopilot.eval"]

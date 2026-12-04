@@ -1,0 +1,42 @@
+# 统一行尾：仓库内一律 LF。
+#
+# **为什么必须显式声明**：
+# Windows 上 core.autocrlf=true 会在 checkout 时把 LF 转成 CRLF、
+# commit 时再转回去。这在纯 Windows 开发时看不出来，但：
+#
+# 1. Phase 2 的容器是 Linux —— 容器内看到 CRLF 的 shell 脚本会直接
+#    报 `bad interpreter: /bin/bash^M`；
+# 2. apply_patch 的锚点匹配是逐字符的，`old_content` 用 LF 写的，
+#    文件却是 CRLF，会导致所有补丁以 `anchor_not_found` 失败；
+# 3. eval fixture 用 newline="\n" 写入，若被 Git 改写，
+#    「修复前失败/修复后通过」的自检结论就不再可信。
+#
+# 显式声明后 Git 不再猜测，行为在任何平台都一致。
+
+* text=auto eol=lf
+
+# 明确按文本处理（避免二进制误判）
+*.py    text eol=lf
+*.md    text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.toml  text eol=lf
+*.json  text eol=lf
+*.ts    text eol=lf
+*.tsx   text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+*.sh    text eol=lf
+*.cfg   text eol=lf
+*.txt   text eol=lf
+
+# 二进制：绝不转换行尾
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.zip   binary
+*.woff  binary
+*.woff2 binary
