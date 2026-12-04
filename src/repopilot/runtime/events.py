@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any, Protocol, runtime_checkable
+from uuid import UUID
 
 from repopilot.domain.types import Event, EventType, Phase, new_id, utc_now
 from repopilot.logging import get_logger
@@ -88,9 +89,19 @@ class InMemoryEventRecorder:
         return event
 
     def events(self, task_id: str | None = None) -> list[Event]:
-        """取事件列表。"""
-        target = task_id or self._task_id
-        return [e for e in self._events if str(e.task_id) == target]
+        """取事件列表。
+
+        **必须按 UUID 值比较，不能按字符串比较**：pydantic 会把
+        ``UUID`` 规范化成带连字符的形式，而调用方可能传 32 位无连字符的
+        hex（``uuid4().hex``）。字符串比较会让查询恒返回空——这个坑很隐蔽，
+        因为写入侧不报错，只有读取侧静默丢数据。
+
+        非 UUID 形式的 task_id 直接抛 ``ValueError``：``record()`` 本身也
+        要求 UUID，这里保持一致，**不做静默降级**（静默返回空列表正是
+        上面那个 bug 的形态）。
+        """
+        target = UUID(str(task_id or self._task_id))
+        return [e for e in self._events if e.task_id == target]
 
     def events_by_type(self, event_type: EventType) -> list[Event]:
         """按类型过滤。"""

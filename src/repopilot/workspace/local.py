@@ -91,6 +91,7 @@ class LocalWorkspace:
         repo: Repo | None = None,
         allow_test_files: bool = True,
         max_read_lines: int = 150,
+        owns_directory: bool = False,
     ) -> None:
         """初始化。
 
@@ -99,6 +100,9 @@ class LocalWorkspace:
             repo: 已打开的 Repo 对象；为 None 时自动打开。
             allow_test_files: 是否允许访问测试文件（apply_patch 会传 False）。
             max_read_lines: 单次读取的最大行数（ACI 窗口限制）。
+            owns_directory: **本实例是否拥有该目录**。只有克隆出来的工作目录
+                才允许被 ``cleanup()`` 删除——对用户本地仓库调用 cleanup
+                等于删掉用户代码，这是安全红线（不覆盖/破坏用户原仓库）。
         """
         self._root = root.resolve()
         if not self._root.exists():
@@ -112,6 +116,7 @@ class LocalWorkspace:
         self._git = GitOps(repo if repo is not None else GitOps.open(self._root))
         self._max_read_lines = max_read_lines
         self._base_commit = self._git.head_commit()
+        self._owns_directory = owns_directory
 
     # ------------------------------------------------------------ 构造
     @classmethod
@@ -140,12 +145,16 @@ class LocalWorkspace:
         target = workspace_root.resolve() / sub
         repo = GitOps.clone(url, target)
         logger.info("workspace_created", root=str(target), repo_url=url)
-        return cls(target, repo=repo, max_read_lines=max_read_lines)
+        return cls(target, repo=repo, max_read_lines=max_read_lines, owns_directory=True)
 
     @classmethod
     def open_existing(cls, path: Path, *, max_read_lines: int = 150) -> LocalWorkspace:
-        """打开已存在的本地仓库（不克隆）。"""
-        return cls(path, max_read_lines=max_read_lines)
+        """打开已存在的本地仓库（不克隆）。
+
+        **不拥有该目录**——``cleanup()`` 不会删除它。用户本地仓库被删是
+        不可接受的事故。
+        """
+        return cls(path, max_read_lines=max_read_lines, owns_directory=False)
 
     # ------------------------------------------------------------ 属性
     @property
@@ -386,8 +395,16 @@ class LocalWorkspace:
         return self._git.diff_against(self._base_commit, relative_path)
 
     # ------------------------------------------------------------ 生命周期
+    @property
+    def owns_directory(self) -> bool:
+        """本实例是否拥有工作目录（决定 ``cleanup()`` 能否删除它）。"""
+        return self._owns_directory
+
     def cleanup(self) -> None:
         """删除工作目录。幂等。
+
+        **只删除自己克隆出来的目录**：对用户本地仓库调用 cleanup 等于删掉
+        用户代码——这是安全红线。``open_existing`` 打开的工作空间会被跳过。
 
         **Windows 特别处理**：GitPython 持有的句柄可能延迟释放，且文件被
         占用时 ``rmtree`` 会失败。这里做有限次重试 + 逐文件降级删除，
@@ -401,6 +418,10 @@ class LocalWorkspace:
             self._git.close()
         except Exception:
             logger.debug("git_close_failed", root=str(self._root))
+
+        if not self._owns_directory:
+            logger.debug("workspace_cleanup_skipped", root=str(self._root))
+            return
 
         if not self._root.exists():
             return

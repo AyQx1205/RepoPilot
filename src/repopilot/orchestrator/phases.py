@@ -429,12 +429,14 @@ async def run_report(
 
     status_result = await ctx.registry.invoke("git_status", {}, tool_ctx, Phase.REPORT)
     status_summary = ""
-    changed_files: list[str] = []
     if status_result.ok and status_result.data is not None:
         status_summary = str(status_result.data.summary)
-        changed_files = _extract_changed_files(str(status_result.data.summary))
     elif status_result.error is not None:
         logger.warning("report_status_failed", error_code=status_result.error.code)
+
+    # 变更文件从 diff 头解析，而不是从 git status 的人类可读摘要里猜——
+    # 摘要格式是给模型看的，不保证结构稳定。
+    changed_files = _changed_files_from_diff(diff)
 
     markdown = _render_report(
         prepare=prepare,
@@ -453,19 +455,23 @@ async def run_report(
     )
 
 
-def _extract_changed_files(status_summary: str) -> list[str]:
-    """从 git status 摘要里提取变更文件（尽力而为，解析失败返回空）。"""
+def _changed_files_from_diff(diff: str) -> list[str]:
+    """从 unified diff 的 ``diff --git a/x b/x`` 头解析变更文件。
+
+    **为什么不用 git status 摘要**：摘要格式是给模型看的人类可读文本，
+    不保证结构稳定；diff 头是机器可解析的。
+    """
     files: list[str] = []
-    for line in status_summary.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    for line in diff.splitlines():
+        if not line.startswith("diff --git "):
             continue
-        # 形如 " M src/app.py" 或 "?? new.py"
-        parts = stripped.split(maxsplit=1)
-        if len(parts) == 2 and len(parts[0]) <= 2:
-            path = parts[1].strip()
-            if path and path not in files:
-                files.append(path)
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        target = parts[3]
+        path = target[2:] if target.startswith("b/") else target
+        if path and path not in files:
+            files.append(path)
     return files
 
 

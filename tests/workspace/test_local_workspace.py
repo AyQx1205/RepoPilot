@@ -353,15 +353,42 @@ class TestLifecycle:
             LocalWorkspace.open_existing(plain)
         assert exc.value.code == "not_a_git_repo"
 
-    def test_cleanup_removes_dir(self, tmp_path: Path, sample_repo: Path) -> None:
+    def test_cleanup_never_removes_user_repo(self, sample_repo: Path) -> None:
+        """**安全红线**：对用户本地仓库调 cleanup 绝不能删库。
+
+        ``open_existing`` 不拥有目录，cleanup 只释放 Git 句柄。
+        （此前的实现会直接 rmtree 用户仓库——已修复。）
+        """
         ws = LocalWorkspace.open_existing(sample_repo)
+        assert ws.owns_directory is False
+
         ws.cleanup()
+
+        assert sample_repo.exists()
+        assert (sample_repo / "src").exists()
+
+    def test_cleanup_removes_owned_dir(self, sample_repo: Path) -> None:
+        """克隆出来的工作目录（owns_directory=True）必须被清理。
+
+        否则僵尸工作空间会长期累积撑爆磁盘。
+        """
+        ws = LocalWorkspace(sample_repo, owns_directory=True)
+        assert ws.owns_directory is True
+
+        ws.cleanup()
+
         assert not sample_repo.exists()
 
-    def test_cleanup_idempotent(self, tmp_path: Path, sample_repo: Path) -> None:
+    def test_cleanup_idempotent(self, sample_repo: Path) -> None:
+        ws = LocalWorkspace(sample_repo, owns_directory=True)
+        ws.cleanup()
+        ws.cleanup()  # 不应抛异常
+
+    def test_cleanup_idempotent_for_unowned(self, sample_repo: Path) -> None:
         ws = LocalWorkspace.open_existing(sample_repo)
         ws.cleanup()
         ws.cleanup()  # 不应抛异常
+        assert sample_repo.exists()
 
     def test_repo_name(self, ws: LocalWorkspace) -> None:
         assert ws.repo_name == "sample"

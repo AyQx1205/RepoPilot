@@ -110,6 +110,50 @@ class TestQueries:
         assert recorder.events(mine)
         assert recorder.events(other) == []
 
+    def test_events_match_hex_task_id_without_dashes(self) -> None:
+        """回归：pydantic 会把 UUID 规范成带连字符形式，字符串比较会恒返回空。
+
+        API 层的 task_id 是 ``uuid4().hex``（32 位无连字符），
+        按字符串比较会让 ``/events`` 静默返回空列表。
+        """
+        hex_id = uuid4().hex
+        assert "-" not in hex_id
+        recorder = InMemoryEventRecorder(task_id=hex_id)
+        recorder.record(EventType.TASK_CREATED)
+
+        assert len(recorder.events(hex_id)) == 1
+        assert len(recorder.events()) == 1
+
+    def test_events_match_dashed_task_id(self) -> None:
+        dashed = str(uuid4())
+        recorder = InMemoryEventRecorder(task_id=dashed)
+        recorder.record(EventType.TASK_CREATED)
+        assert len(recorder.events(dashed)) == 1
+
+    def test_events_match_equivalent_forms(self) -> None:
+        """同一 UUID 的 hex 与 dashed 形式必须互相可查。"""
+        value = uuid4()
+        recorder = InMemoryEventRecorder(task_id=value.hex)
+        recorder.record(EventType.TASK_CREATED)
+
+        assert len(recorder.events(str(value))) == 1
+        assert len(recorder.events(value.hex)) == 1
+
+    def test_events_with_non_uuid_task_id_raises(self) -> None:
+        """不做静默降级——静默返回空列表正是这个 bug 的形态。"""
+        recorder = InMemoryEventRecorder()
+        recorder.record(EventType.TASK_CREATED)
+        with pytest.raises(ValueError):
+            recorder.events("not-a-uuid")
+
+    def test_non_uuid_task_id_cannot_be_recorded(self) -> None:
+        """写入侧同样要求 UUID——两侧约束一致。"""
+        from pydantic import ValidationError
+
+        recorder = InMemoryEventRecorder(task_id="not-a-uuid")
+        with pytest.raises(ValidationError):
+            recorder.record(EventType.TASK_CREATED)
+
     def test_events_by_type(self) -> None:
         recorder = InMemoryEventRecorder()
         recorder.record(EventType.LLM_REQUEST)
