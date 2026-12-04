@@ -425,7 +425,27 @@ stateDiagram-v2
 
 ## 五、迁移与事务
 
-1. **迁移工具**：Alembic。Phase 3 引入 PostgreSQL 时启用；Phase 1 用 SQLite 时先不引入迁移框架，但表结构以本文档为准，DDL 由 `schema.sql` 单文件维护，Phase 3 迁 Alembic。
+1. **迁移工具**：Alembic。Phase 3 引入 PostgreSQL 时启用。
+
+> **⚠️ Phase 1 实际实现与本文档的偏离（有意为之）**
+>
+> Phase 1 **没有落地任何数据库**：没有 `schema.sql`、没有 `db/` 模块、
+> 没有 SQLite。任务状态用 `api/store.py` 的 `InMemoryTaskStore`，
+> 事件用 `runtime/events.py` 的 `InMemoryEventRecorder`。
+>
+> **为什么**：Phase 1 的目标是验证核心假设「LLM 能否可靠定位并修复问题」。
+> 引入数据库会让「进程重启丢任务」这类问题混进模型能力评估——一旦评测失败，
+> 很难分清是模型不行还是持久化有 bug。**先排除变量，再加复杂度。**
+>
+> **为什么仍然保留本文档**：本文档定义的是 Phase 3 的目标 schema，
+> Phase 1 的内存实现已经按它的**语义**设计（append-only 事件、`TaskStore`
+> 与 `EventRecorder` 都是 Protocol，可替换实现），因此迁移时不需要改业务代码，
+> 只需新增一个实现。
+>
+> **Phase 3 需要注意**：`InMemoryEventRecorder.events()` 用 `UUID(str(...))`
+> 做**值比较**而非字符串比较——pydantic 会把 UUID 规范成带连字符形式，
+> 而 API 层用 `uuid4().hex`（无连字符），字符串比较会恒返回空。
+> 换 DB 实现时必须保持这个语义，否则 `/events` 会静默返回空列表。
 
 2. **事务边界**：
    - 一次 `apply_patch` 的"写文件 + 记 patches 行 + 记 run_events 行"必须在**同一事务**内。否则进程在中间崩溃会出现"文件改了但没记录"的不一致。

@@ -133,9 +133,9 @@ flowchart TD
 ### 1.2 依赖方向（严格单向）
 
 ```
-api → engine → orchestrator → runtime → tools → workspace → infra
-                              ↓
-                          context → workspace
+eval → api → engine → orchestrator → runtime → tools → workspace → infra
+                                        ↓
+                                    context → workspace
 ```
 
 **规则**：
@@ -145,8 +145,17 @@ api → engine → orchestrator → runtime → tools → workspace → infra
 - `tools` 依赖 `workspace` 的**抽象**（Workspace Protocol），不依赖 Local / Docker 实现。
 - `context` 被 `tools` 与 `runtime` 使用，只依赖 `workspace`。
 - 跨层传递用 DTO（Pydantic），不传 ORM 对象。
+- `eval` 位于最上层：它**驱动**整条流水线来评测，是「使用者」而非「被依赖者」。
+  **任何生产模块都不得 import `eval`**——否则生产代码会带上评测副作用
+  （oracle 补丁、临时仓库、假 LLM）。
 
 **防循环依赖**：用 `import-linter` 在 CI 中固化契约（见 DEVELOPMENT_PLAN 质量门禁）。
+
+> **当前状态**：`repopilot.infra`（Phase 3）与 `repopilot.engine`（Phase 3）尚未落地，
+> `lint-imports` 会报 `Missing layer` 而无法运行。在它们落地前，
+> 由 `tests/test_architecture.py` 用 AST 独立实现同一份契约（层顺序直接读
+> `pyproject.toml`，避免两处漂移），覆盖函数体内延迟 import 与相对 import
+> 越界，并已用变异验证确认能精准拦截违规。
 
 ---
 
@@ -343,6 +352,34 @@ class Workspace(Protocol):
 | `db/`        | SQLAlchemy 引擎、session、模型、迁移                 |
 | `logging.py` | structlog + trace_id 绑定                     |
 | `config.py`  | Pydantic Settings，密钥只从环境变量                  |
+
+### 2.9 评测层（`src/repopilot/eval/`，Phase 1 已落地）
+
+原计划在 Phase 6 才做评测，**实际提前到 Phase 1**——因为「LLM 能否可靠定位并修复问题」
+是整个项目的核心假设（R20）。核心假设没验证就推进隔离、异步、上下文工程，
+等于给一个不确定的东西堆运维负担。
+
+| 组件             | 职责                                                        |
+| -------------- | --------------------------------------------------------- |
+| `fixtures.py`  | 5 个难度分层 fixture，用代码定义 + `materialize()` 落成**真 git 仓库**          |
+| `metrics.py`   | 阈值、决策表、`EvalReport`、定位/补丁一次成功的判据                         |
+| `runner.py`    | `EvalRunner` + `OracleLLM`（dry-run 用已知正确答案验证评测器本身）           |
+| `scripts/eval_e2e.py` | CLI 入口                                              |
+
+**设计要点**：
+
+- **fixture 用代码定义而非散落目录**：每个 fixture 都要被 `git init` + commit 后交给
+  流水线，散落目录做不到；期望答案（目标文件 / 目标符号 / oracle 补丁）与源码放在一起
+  不会漂移；新增 fixture 只需加一条数据。
+- **必须落成真 git 仓库**：流水线的 `git_diff` / `git_status` / 基线 commit 都依赖 git，
+  用假仓库会让评测结论不可信。
+- **dry-run 满分是硬要求**：oracle 已知正确答案，拿不到满分说明**评测链路**有问题，
+  而不是模型不行。这是区分「评测器 bug」与「模型能力不足」的关键手段——两者后续
+  动作完全不同。
+- **fixture 有效性由测试守护**：每个 fixture 必须满足「修复前测试真的失败、
+  修复后真的通过、oracle 锚点唯一」。fixture 本身是坏的，评测结论毫无意义。
+- **越档率按调用加权**而非按任务平均：一次越档的调用成本是同档的 3.08 倍，
+  按任务平均会稀释掉真实的成本风险。
 
 ---
 
@@ -1215,48 +1252,72 @@ RepoPilot/
 │   ├── ARCHITECTURE.md          # 本文档
 │   ├── DATA_MODEL.md
 │   └── DEVELOPMENT_PLAN.md
-├── prompts/                     # Prompt 版本化
-│   ├── explore/
-│   │   ├── v1.0.0.md
-│   │   └── meta.json
-│   ├── plan/
-│   └── fix/
 ├── config/
 │   ├── settings.toml            # 非密钥配置
 │   ├── models.yaml              # 模型与单价（不含密钥）
 │   └── test_commands.yaml       # run_tests 白名单模板
+├── scripts/
+│   └── eval_e2e.py              # Phase 1 端到端评测 CLI
 ├── src/repopilot/
 │   ├── __init__.py
 │   ├── config.py
 │   ├── exceptions.py            # 业务 / 模型 / 基础设施异常
 │   ├── logging.py
-│   ├── api/
-│   ├── engine/                  # Task Engine
-│   ├── orchestrator/            # 阶段编排
-│   ├── runtime/                 # Agent Runtime
-│   ├── tools/
+│   ├── api/                     # ✅ Phase 1
+│   │   ├── app.py               # create_app 工厂 + 异常处理器
+│   │   ├── deps.py              # 依赖注入（store / settings / llm_factory / trace_id）
+│   │   ├── schemas.py           # 请求响应契约（extra="forbid"）
+│   │   ├── store.py             # TaskStore Protocol + 内存实现
+│   │   └── routes/tasks.py
+│   ├── engine/                  # Task Engine（Phase 3）
+│   ├── orchestrator/            # ✅ Phase 1：阶段编排 + 迭代控制
+│   │   ├── prompts.py           # PROMPT_VERSION + 三段角色 prompt
+│   │   ├── phases.py            # prepare/explore/plan/fix/verify/report
+│   │   ├── iteration.py         # IterationController + 测试反馈构造
+│   │   └── pipeline.py          # TaskPipeline.run()
+│   ├── runtime/                 # ✅ Phase 1：Agent Runtime
+│   │   ├── loop.py              # 有界循环 + ContextTrimmer 扩展点
+│   │   ├── budget.py            # 预算 / 阶梯计价 / StepCounter
+│   │   ├── guard.py             # ActionGuard 指纹 + ProgressGuard
+│   │   └── events.py            # append-only 事件记录
+│   ├── tools/                   # ✅ Phase 1
 │   │   ├── base.py
-│   │   ├── registry.py
-│   │   └── impl/
-│   ├── workspace/
+│   │   ├── registry.py          # 阶段即权限边界（PHASE_TOOL_ALLOWLIST）
+│   │   └── impl/                # 8 个工具
+│   ├── workspace/               # ✅ Phase 1
 │   │   ├── base.py
-│   │   ├── path_guard.py
-│   │   ├── local.py
+│   │   ├── path_guard.py        # 路径逃逸与符号链接拦截
+│   │   ├── local.py             # owns_directory：只删自己克隆的目录
 │   │   └── docker.py            # Phase 2
-│   ├── context/
-│   ├── infra/
-│   │   ├── llm/
+│   ├── context/                 # ✅ Phase 1
+│   │   ├── repo_map.py          # 仓库摘要（预算内逐级降级）
+│   │   ├── search.py            # ripgrep + Python 降级路径
+│   │   └── assembler.py         # 固定前缀 / 动态追加 / 按轮裁剪
+│   ├── llm/                     # ✅ Phase 1（独立成层，不在 infra 下）
+│   │   ├── base.py
+│   │   ├── openai_compatible.py
+│   │   └── tokens.py            # estimate_tokens（无 SDK 依赖）
+│   ├── infra/                   # Phase 3
 │   │   ├── db/
 │   │   └── queue/
-│   └── domain/                  # 领域模型与事件类型
+│   ├── domain/                  # ✅ Phase 1：领域类型与事件类型
+│   └── eval/                    # ✅ Phase 1（提前于原计划的 Phase 6）
+│       ├── fixtures.py          # 5 个难度分层 fixture
+│       ├── metrics.py           # 阈值 / 决策表 / EvalReport
+│       └── runner.py            # EvalRunner + OracleLLM
 ├── tests/
-│   ├── unit/
-│   ├── integration/
-│   └── fixtures/repos/          # 自建 fixture 仓库
-└── eval/                        # Phase 6
-    ├── cases/
-    └── run.py
+│   ├── test_architecture.py     # 分层契约（AST 实现，infra 落地前的守护）
+│   ├── api/  context/  eval/  llm/  orchestrator/  runtime/  tools/  workspace/
+└── .gitattributes               # 钉死 LF（Phase 2 进 Linux 容器的前提）
 ```
+
+> **与原计划的偏离（有意为之）**：
+> 1. `llm/` 独立成层而非放在 `infra/llm/`：LLM Client 是 Agent 的核心抽象，
+>    不该与 DB / 队列这类可替换基础设施混为一谈。
+> 2. `eval/` 从 Phase 6 提前到 Phase 1：核心假设（R20「LLM 能否可靠修复」）必须
+>    在堆隔离、异步、上下文工程之前验证。
+> 3. `prompts/` 目录未落地：prompt 目前以 Python 常量 + `PROMPT_VERSION` 管理，
+>    便于与代码同步评审；Phase 5 需要 A/B 对比时再拆成文件。
 
 ---
 

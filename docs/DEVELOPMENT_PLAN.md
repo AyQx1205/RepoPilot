@@ -65,17 +65,17 @@
 
 ### 1.1 实施顺序（详见第六节）
 
-| 步骤 | 目标 | 产出 |
-|---|---|---|
-| 1.1 | 项目骨架与配置 | `pyproject.toml`、配置模块、异常体系、日志 |
-| 1.2 | LLM Client | 统一调用封装：超时、重试、成本统计、配置切换模型 |
-| 1.3 | Workspace（local） | 克隆、路径校验、文件读写、Git 操作 |
-| 1.4 | Tool System | 工具基类、注册表、8 个初始工具、Pydantic 校验 |
-| 1.5 | Agent Runtime | 有界循环、阶段状态、工具白名单、停止条件 |
-| 1.6 | Context Builder（基础） | 目录结构、ripgrep 搜索、上下文组装与截断 |
-| 1.7 | Orchestrator | 阶段编排 + 迭代控制 |
-| 1.8 | FastAPI 服务 | 任务创建与查询（同步执行，Phase 3 再异步化） |
-| 1.9 | 端到端验证 | 真实仓库跑通一次修复 |
+| 步骤 | 目标 | 产出 | 状态 |
+|---|---|---|---|
+| 1.1 | 项目骨架与配置 | `pyproject.toml`、配置模块、异常体系、日志 | ✅ `a21bcff` |
+| 1.2 | LLM Client | 统一调用封装：超时、重试、成本统计、配置切换模型 | ✅ `4f4cc9d` |
+| 1.3 | Workspace（local） | 克隆、路径校验、文件读写、Git 操作 | ✅ `9c7099b` |
+| 1.4 | Tool System | 工具基类、注册表、8 个初始工具、Pydantic 校验 | ✅ `5616314` |
+| 1.5 | Agent Runtime | 有界循环、阶段状态、工具白名单、停止条件 | ✅ `9abd698` |
+| 1.6 | Context Builder（基础） | 目录结构、ripgrep 搜索、上下文组装与截断 | ✅ `3845003` |
+| 1.7 | Orchestrator | 阶段编排 + 迭代控制 | ✅ `0ceea50` |
+| 1.8 | FastAPI 服务 | 任务创建与查询（同步执行，Phase 3 再异步化） | ✅ `ed92fa0` |
+| 1.9 | 端到端验证 | 评测基础设施 + dry-run 自检；**真实模型评测待 `DASHSCOPE_API_KEY`** | ⚠️ `0495117` |
 
 ### 1.2 验收标准
 
@@ -603,6 +603,60 @@ tests/
 **成本不是此步的约束**：单任务 ¥0.05–0.35，即使全局切 `qwen4-max`（¥7–20/任务）也在可接受范围。**质量不达标时没有理由为省钱硬撑**。
 
 **这是 Phase 1 最重要的一步**：它验证的是项目是否值得继续投入，以及**所选模型是否够用**。
+
+#### 实施记录（已完成）
+
+**交付物**：
+
+| 文件 | 职责 |
+|---|---|
+| `src/repopilot/eval/fixtures.py` | 5 个难度分层 fixture，用代码定义 + `materialize()` 落成**真 git 仓库**（流水线依赖 git 基线 commit 与 diff，假仓库会让结论不可信） |
+| `src/repopilot/eval/metrics.py` | `THRESHOLDS` / `DECISION_TABLE` / `EvalReport` / `judge_localization` / `judge_first_patch_success` / `apply_decision_tree` |
+| `src/repopilot/eval/runner.py` | `EvalRunner` + `OracleLLM`（dry-run 用已知正确答案验证评测器本身） |
+| `scripts/eval_e2e.py` | CLI：`--dry-run` / `--model` / `--fixtures` / `--budget-cny` / `--max-iterations` / `--output` / `--log-level` |
+| `tests/eval/` | 62 个测试，核心断言「修复前测试真的失败、修复后真的通过」 |
+| `tests/test_architecture.py` | 5 个测试，替代暂无法运行的 import-linter（见下） |
+
+**5 个 fixture 的实际难度设计**：
+
+| ID | 难度 | 缺陷 | 难点 |
+|---|---|---|---|
+| `L1_single_file_logic` | L1 | 运算符写反（`a - b` 应为 `a + b`） | 单文件单函数，错误直接可见 |
+| `L2_boundary_condition` | L2 | 空列表未处理（`ZeroDivisionError`） | 需读测试才知道期望值是 0 而非抛异常 |
+| `L3_cross_file_call` | L3 | 调用了不存在的 `get_user`（实际叫 `fetch_user`） | 报错在 `service.py`，正确名字在 `repo.py` |
+| `L4_error_handling` | L4 | 吞掉异常返回 `None` | 需求是「改变行为契约」而非「让测试变绿」，模型容易只补一个 assert |
+| `L5_config_type_error` | L5 | 字符串 `timeout` 参与乘法（`'30' * 2 == '3030'`） | 无异常、无崩溃、结果只是不对；且默认路径正确，只有显式传字符串才出错 |
+
+**dry-run 自检结果（满分）**：5/5 定位 ✓、补丁一次成功 ✓、端到端 ✓，越档率 0，单任务成本 ¥0.008。
+
+> **dry-run 的意义**：oracle 已知正确答案，如果它都拿不到满分，说明评测链路本身有问题，而不是模型不行。这是区分「评测器 bug」与「模型能力不足」的关键手段——两者结论与后续动作完全不同。
+
+**fixture 设计的两个硬约束**（都是踩过才定下来的）：
+
+1. **oracle 锚点必须在文件中唯一**。`L1` 的 `return a - b` 在 `add` 与 `sub` 里都出现，直接用作 `old_content` 会被 `apply_patch` 以 `anchor_not_unique` 拒绝——这是工具的**正确行为**，不是缺陷。因此 oracle 锚点带上 `def` 行，并新增「锚点不唯一必须被拒绝」的测试锁定该语义。
+2. **缺陷必须在修复前真的让测试失败**。`L5` 最初设计为「JSON 的 `false` 未被解析成字符串」，但 `json.loads` 已把它解析成布尔值，`raw.get("debug", "false")` 返回 `False` 而非字符串——**缺陷前提不成立，修复前测试就通过**。重新设计为「字符串 `timeout` 参与算术运算」后才满足要求。
+
+**⚠️ 真实模型评测尚未执行**：需要 `DASHSCOPE_API_KEY`。执行命令：
+
+```bash
+python scripts/eval_e2e.py --model qwen3.7-flash --output docs/EVAL_PHASE1.md
+```
+
+在拿到真实数据前，**定位正确率 / 补丁一次成功率 / 越档率均为未知**，不能声称核心假设已验证。上表的量化判定标准与决策树待真实评测后套用。
+
+#### 架构契约的临时守护
+
+`pyproject.toml` 的 import-linter 契约声明了 `repopilot.infra` 层，但该层要 Phase 3（异步任务系统）才落地，导致 `lint-imports` 现在直接报 `Missing layer` 无法运行。架构约束是硬要求，不能因为工具跑不起来就失去守护，因此：
+
+- `tests/test_architecture.py` 用 AST 独立实现同一份契约，**层顺序直接读 `pyproject.toml`**（避免两处漂移）；
+- 覆盖函数体内的延迟 import（真 import 无法发现，而那恰恰是最容易绕过检查的写法）；
+- 额外断言「生产模块不得依赖 `eval`」（否则生产代码会带上评测副作用）；
+- 额外断言「相对 import 不得越过包边界」（`from ..api import x` 能绕过绝对 import 检查）；
+- 已用**变异验证**确认能精准拦截：注入 `domain → tools` 与 `llm → eval` 后测试均失败并定位到文件与模块，还原后恢复全绿。
+
+同时新增 `.gitattributes` 钉死 LF：Windows 的 `core.autocrlf=true` 会把仓库文件转成 CRLF，Phase 2 进 Linux 容器后会破坏 shell 脚本与 `apply_patch` 的锚点匹配（`old_content` 用 LF 写、文件是 CRLF → 所有补丁 `anchor_not_found`）。
+
+**门禁状态**：836 passed / 5 skipped，ruff check + ruff format + mypy strict 全绿。
 
 ---
 
