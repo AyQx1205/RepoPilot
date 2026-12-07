@@ -463,6 +463,14 @@ class Settings(BaseSettings):
     container_memory_mb: int = Field(default=1024, gt=0, alias="REPOPILOT_CONTAINER_MEMORY_MB")
     container_cpus: float = Field(default=1.0, gt=0, alias="REPOPILOT_CONTAINER_CPUS")
 
+    # Phase 3：权威数据源（PostgreSQL）与队列唤醒（Redis）。
+    # 默认值对应 docker-compose.yml，仅用于本地开发；生产必须通过环境变量覆盖。
+    database_url: str = Field(
+        default="postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot",
+        alias="REPOPILOT_DATABASE_URL",
+    )
+    redis_url: str = Field(default="redis://localhost:6380/0", alias="REPOPILOT_REDIS_URL")
+
     models_config_path: Path = Field(
         default=Path("config/models.yaml"), alias="REPOPILOT_MODELS_CONFIG"
     )

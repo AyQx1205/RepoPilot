@@ -1,0 +1,44 @@
+# RepoPilot 本地开发依赖：PostgreSQL（权威数据源）+ Redis（队列唤醒信号）。
+#
+# 端口用 5433 / 6380，避开开发者本机可能已有的 5432 / 6379 服务。
+# 凭据只用于本地开发，不是生产配置；生产部署应通过环境变量覆盖。
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: repopilot-postgres
+    environment:
+      POSTGRES_DB: repopilot
+      POSTGRES_USER: repopilot
+      POSTGRES_PASSWORD: repopilot
+    ports:
+      - "5433:5432"
+    volumes:
+      - repopilot-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U repopilot -d repopilot"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: repopilot-redis
+    # AOF 持久化：Worker 重启后队列里尚未消费的任务不丢。
+    # 注意 Redis 只做唤醒，任务状态的唯一权威仍是 PostgreSQL。
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6380:6379"
+    volumes:
+      - repopilot-redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+volumes:
+  repopilot-pgdata:
+  repopilot-redisdata:
