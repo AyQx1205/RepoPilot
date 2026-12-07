@@ -117,6 +117,9 @@ def client(repo_path: Path, llm_instances: list[HappyLLM], tmp_path: Path) -> Te
         REPO_ROOT / "config" / "models.yaml", require_api_key=False
     )
     settings.workspace_root = tmp_path / "workspaces"
+    # 这些测试验证 API 行为与编排逻辑，不验证容器隔离（有专门的集成测试）。
+    # 显式设 local，避免隐式依赖 Docker daemon 与环境默认配置。
+    settings.execution_backend = "local"
 
     def factory() -> Any:
         instance = HappyLLM()

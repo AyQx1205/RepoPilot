@@ -149,6 +149,9 @@ class PhaseContext:
     plan_max_steps: int = 10
     fix_max_steps: int = 20
     max_wall_clock_s: float = 1800.0
+    # 工具级注入（Phase 2）：executor / test_timeout_s 等。
+    # 显式字段而非全局变量——避免并发任务互相污染执行器。
+    tool_extra: dict[str, Any] = field(default_factory=dict)
 
     def tool_ctx(self, phase: Phase, *, iteration: int = 0) -> ToolContext:
         """构造工具执行上下文。"""
@@ -158,6 +161,7 @@ class PhaseContext:
             phase=str(phase),
             iteration=iteration,
             workspace=self.workspace,
+            extra=dict(self.tool_extra),
         )
 
     def agent_loop(self, *, max_steps: int) -> AgentLoop:

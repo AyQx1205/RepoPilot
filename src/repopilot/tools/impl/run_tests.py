@@ -17,13 +17,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
-import subprocess
 import sys
-import time
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 
 from pydantic import BaseModel, Field
 
@@ -31,19 +28,24 @@ from repopilot.domain.types import ToolPermission
 from repopilot.exceptions import BusinessError, InfraError
 from repopilot.logging import get_logger
 from repopilot.tools.base import Tool, ToolContext, ToolInputBase
+from repopilot.workspace.execution import Executor, LocalExecutor
 
 __all__ = ["RunTestsTool"]
 
 logger = get_logger(__name__)
 
 # 命令模板白名单。**模型只能选模板名，不能自定义命令。**
+#
+# 解释器用逻辑名 ``python`` 而非 ``sys.executable``：
+# ``sys.executable`` 是**宿主机**绝对路径（Windows 上是 C:\...\python.exe），
+# 传给容器必然 exit 127。由执行器在 ``prepare_argv`` 里解析成各自环境的解释器。
 COMMAND_TEMPLATES: dict[str, list[str]] = {
     # pytest：覆盖绝大多数 Python 项目
-    "pytest": [sys.executable, "-m", "pytest"],
+    "pytest": ["python", "-m", "pytest"],
     # unittest：无 pytest 的项目
-    "unittest": [sys.executable, "-m", "unittest", "discover"],
+    "unittest": ["python", "-m", "unittest", "discover"],
     # 语法检查：无需依赖，快速验证补丁没破坏语法
-    "compileall": [sys.executable, "-m", "compileall", "-q"],
+    "compileall": ["python", "-m", "compileall", "-q"],
 }
 
 # pytest 允许的参数（模型可填）。**任何不在此列表的参数都会被拒绝。**
@@ -189,35 +191,44 @@ class RunTestsTool(Tool[RunTestsInput, RunTestsOutput]):
                 argv.extend(["-k", validated.keyword])
         argv.extend(validated.paths)
 
-        # ---- 4. 执行（无状态 subprocess，不保持 shell session）----
-        # 用 asyncio.to_thread 包装阻塞的 subprocess.run，避免阻塞事件循环
-        # （项目要求「异步代码不得随意混用阻塞操作」）。
+        # ---- 4. 执行（可插拔执行器）----
+        # **执行层是唯一需要隔离的地方**：pytest 会 import 仓库里的 conftest.py，
+        # 那是来自公开仓库的任意代码。ctx.extra["executor"] 由编排层注入
+        # （Docker 模式）或默认 LocalExecutor（Phase 1 行为）。
+        # 用 asyncio.to_thread 包装阻塞执行，避免阻塞事件循环。
         root = Path(ctx.workspace.root)
         timeout_s = float(ctx.extra.get("test_timeout_s", 300.0))
-        env = self._build_env(root)
+        injected = ctx.extra.get("executor")
+        # 鸭子类型：只要求 run 方法。自定义执行器可以不实现 prepare_argv
+        # （下方用 getattr 兜底），不强迫它们适配完整 Protocol。
+        executor = cast(
+            Executor,
+            injected if callable(getattr(injected, "run", None)) else LocalExecutor(),
+        )
 
-        logger.info("run_tests_start", template=validated.template, paths=validated.paths)
-        start = time.monotonic()
+        # 逻辑解释器名 → 各执行环境可用的实际路径。
+        # getattr 兜底：外部注入的自定义执行器可能只实现 run（鸭子类型兼容）。
+        prepare = getattr(executor, "prepare_argv", None)
+        if prepare is not None:
+            argv = prepare(argv)
+        elif argv and argv[0] == "python":
+            argv = [sys.executable, *argv[1:]]
+
+        logger.info(
+            "run_tests_start",
+            template=validated.template,
+            paths=validated.paths,
+            executor=type(executor).__name__,
+        )
         try:
-            proc = await asyncio.to_thread(
-                subprocess.run,
+            result = await asyncio.to_thread(
+                executor.run,
                 argv,
-                cwd=str(root),
-                capture_output=True,
-                timeout=timeout_s,
-                env=env,
-                check=False,
+                cwd=root,
+                timeout_s=timeout_s,
             )
-            timed_out = False
-            stdout = proc.stdout.decode("utf-8", errors="replace")
-            stderr = proc.stderr.decode("utf-8", errors="replace")
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
-            stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
-            exit_code = -1
-            logger.warning("run_tests_timeout", timeout_s=timeout_s)
+        except InfraError:
+            raise
         except FileNotFoundError as exc:
             raise InfraError(
                 f"找不到 Python 解释器或测试框架：{exc}",
@@ -233,7 +244,13 @@ class RunTestsTool(Tool[RunTestsInput, RunTestsOutput]):
                 details={"error": str(exc)[:300]},
             ) from exc
 
-        duration = time.monotonic() - start
+        stdout = result.stdout
+        stderr = result.stderr
+        exit_code = result.exit_code
+        timed_out = result.timed_out
+        duration = result.duration_s
+        if timed_out:
+            logger.warning("run_tests_timeout", timeout_s=timeout_s)
 
         # ---- 5. 解析结构化结果 ----
         total, passed, failed, failures = self._parse_pytest_output(stdout + "\n" + stderr)
@@ -268,23 +285,6 @@ class RunTestsTool(Tool[RunTestsInput, RunTestsOutput]):
             failures=failures,
             timed_out=timed_out,
         )
-
-    @staticmethod
-    def _build_env(root: Path) -> dict[str, str]:
-        """构造测试执行环境。
-
-        - 关闭 Python 字节码写入（避免污染工作区）
-        - 强制 UTF-8 输出（避免 Windows GBK 编码导致解析失败）
-        - 禁用 pytest 缓存（减少噪声文件）
-        """
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        env["NO_COLOR"] = "1"  # 去掉 ANSI 颜色码，便于解析
-        env["CI"] = "1"  # 让测试框架进入非交互模式
-        env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
-        return env
 
     @staticmethod
     def _parse_pytest_output(

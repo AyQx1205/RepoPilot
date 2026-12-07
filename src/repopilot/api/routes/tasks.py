@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response, status
@@ -307,6 +308,8 @@ async def run_task(
 
     workspace: Any | None = None
     llm: Any | None = None
+    container_manager: Any | None = None
+    container_handle: Any | None = None
     try:
         workspace = build_workspace(
             repo_url=record.request.repo_url,
@@ -315,6 +318,37 @@ async def run_task(
             task_id=task_id,
         )
         record.workspace = workspace
+
+        # Phase 2：Docker 执行隔离。
+        # **绝不静默降级**：配置选了 docker 但容器起不来就直接失败，
+        # 否则用户会以为测试跑在隔离环境里，实际却在宿主机执行仓库代码。
+        tool_extra: dict[str, Any] = {"test_timeout_s": settings.test_timeout_s}
+        if settings.execution_backend == "docker":
+            from repopilot.workspace.docker import ContainerManager, DockerExecutor
+            from repopilot.workspace.execution import ExecutionBackend
+
+            backend = ExecutionBackend(
+                backend="docker",
+                image=settings.executor_image,
+                memory_mb=settings.container_memory_mb,
+                cpus=settings.container_cpus,
+                timeout_s=settings.test_timeout_s,
+            )
+            container_manager = ContainerManager(backend)
+            container_handle = container_manager.create(task_id, workspace.root)
+            tool_extra["executor"] = DockerExecutor(container_handle)
+            logger.info(
+                "task_execution_isolated",
+                task_id=task_id,
+                container_id=container_handle.container_id,
+                image=backend.image,
+            )
+        else:
+            logger.warning(
+                "task_execution_not_isolated",
+                task_id=task_id,
+                reason="execution_backend=local（测试代码在宿主机执行）",
+            )
 
         budget = Budget(
             limit_cny=budget_cny,
@@ -338,6 +372,7 @@ async def run_task(
             issue=record.request.issue,
             workspace=workspace,
             trace_id=record.trace_id,
+            tool_extra=tool_extra,
         )
         record.result = result
         record.touch(result.status)
@@ -355,6 +390,12 @@ async def run_task(
                 await llm.aclose()
             except Exception:
                 logger.warning("llm_close_failed", task_id=task_id)
+        # 顺序很重要：先删容器（里面可能还在跑测试），再删工作目录。
+        if container_handle is not None and container_manager is not None:
+            try:
+                await asyncio.to_thread(container_manager.remove, container_handle)
+            except Exception:
+                logger.warning("container_cleanup_failed", task_id=task_id)
         if workspace is not None:
             try:
                 workspace.cleanup()

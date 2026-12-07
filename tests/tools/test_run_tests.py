@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -230,3 +231,41 @@ class TestEnvironment:
         assert result.data is not None
         combined = result.data.stdout + result.data.stderr
         assert "\x1b[" not in combined
+
+
+class TestExecutorInjection:
+    """验证执行器可插拔——这是 Phase 2 接入 Docker 的接缝。"""
+
+    @pytest.mark.asyncio
+    async def test_injected_executor_is_used(self, ctx: ToolContext) -> None:
+        """注入的执行器必须被实际调用，而不是被默认 LocalExecutor 忽略。"""
+        from dataclasses import dataclass
+
+        from repopilot.workspace.execution import CommandResult
+
+        @dataclass
+        class _RecordingExecutor:
+            calls: list[list[str]]
+
+            def run(self, argv: list[str], *, cwd: Path, timeout_s: float) -> CommandResult:
+                self.calls.append(argv)
+                return CommandResult(
+                    exit_code=0,
+                    stdout="5 passed in 0.1s",
+                    stderr="",
+                    duration_s=0.1,
+                )
+
+        recorder = _RecordingExecutor(calls=[])
+        ctx.extra["executor"] = recorder
+
+        result = await RunTestsTool().execute(
+            {"template": "pytest", "paths": ["tests/test_ok.py"]}, ctx
+        )
+
+        assert result.ok
+        assert result.data is not None
+        assert result.data.passed
+        assert result.data.tests_passed == 5
+        assert len(recorder.calls) == 1
+        assert recorder.calls[0][:3] == [sys.executable, "-m", "pytest"]

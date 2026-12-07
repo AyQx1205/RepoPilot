@@ -92,6 +92,7 @@ async def main_async(args: argparse.Namespace) -> int:
             budget_cny=args.budget_cny,
             max_iterations=args.max_iterations,
             tier_warn_tokens=models_config.budget.tier_breach_warn_input_tokens,
+            use_docker=args.docker,
         )
         report = await runner.run_all(specs, model=model, notes=notes)
 
@@ -115,6 +116,11 @@ async def main_async(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="RepoPilot Phase 1 端到端评测")
     parser.add_argument("--dry-run", action="store_true", help="用 oracle 补丁验证评测器")
+    parser.add_argument(
+        "--docker",
+        action="store_true",
+        help="在 Docker 容器内执行测试（隔离环境，需先构建 repopilot-executor:1.0.0）",
+    )
     parser.add_argument("--model", default=None, help="模型名（省略则用配置默认）")
     parser.add_argument("--fixtures", nargs="*", default=None, help="只跑指定 fixture ID")
     parser.add_argument("--budget-cny", type=float, default=5.0, help="单任务成本上限")

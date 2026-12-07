@@ -150,6 +150,7 @@ class TaskPipeline:
         issue: str,
         workspace: Any,
         trace_id: str | None = None,
+        tool_extra: dict[str, Any] | None = None,
     ) -> TaskResult:
         """执行完整流程。
 
@@ -158,6 +159,8 @@ class TaskPipeline:
             issue: 问题描述。
             workspace: **已打开的**工作空间（克隆由调用方负责，便于测试与复用）。
             trace_id: 链路追踪 ID。
+            tool_extra: 注入到每个 ``ToolContext.extra`` 的值（如 Docker executor）。
+                用参数而非全局变量，保证并发任务互不影响。
 
         Returns:
             :class:`TaskResult`。任何阶段失败都返回已有产物 + 未完成说明，
@@ -208,6 +211,7 @@ class TaskPipeline:
             plan_max_steps=self._config.plan_max_steps,
             fix_max_steps=self._config.fix_max_steps,
             max_wall_clock_s=self._config.max_wall_clock_s,
+            tool_extra=dict(tool_extra or {}),
         )
 
         # ---------------- explore / plan（有界自主）----------------

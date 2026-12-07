@@ -453,6 +453,16 @@ class Settings(BaseSettings):
     )
     test_timeout_s: float = Field(default=300.0, gt=0, alias="REPOPILOT_TEST_TIMEOUT_S")
 
+    # Phase 2：执行后端。默认 docker（安全），可用环境变量降级到 local。
+    execution_backend: Literal["local", "docker"] = Field(
+        default="docker", alias="REPOPILOT_EXECUTION_BACKEND"
+    )
+    executor_image: str = Field(
+        default="repopilot-executor:1.0.0", alias="REPOPILOT_EXECUTOR_IMAGE"
+    )
+    container_memory_mb: int = Field(default=1024, gt=0, alias="REPOPILOT_CONTAINER_MEMORY_MB")
+    container_cpus: float = Field(default=1.0, gt=0, alias="REPOPILOT_CONTAINER_CPUS")
+
     models_config_path: Path = Field(
         default=Path("config/models.yaml"), alias="REPOPILOT_MODELS_CONFIG"
     )

@@ -78,10 +78,39 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Phase 2：启动时清理上次进程遗留的孤儿容器。
+        # 失败不阻止 API 启动——可能用户就是想用 local 模式，
+        # 但必须留下明确的告警事件，不能静默。
+        if settings.execution_backend == "docker":
+            try:
+                import asyncio
+
+                from repopilot.workspace.docker import ContainerManager
+                from repopilot.workspace.execution import ExecutionBackend
+
+                manager = ContainerManager(
+                    ExecutionBackend(
+                        backend="docker",
+                        image=settings.executor_image,
+                        memory_mb=settings.container_memory_mb,
+                        cpus=settings.container_cpus,
+                    )
+                )
+                cleaned = await asyncio.to_thread(manager.remove_orphans)
+                if cleaned:
+                    logger.warning("startup_orphans_cleaned", count=cleaned)
+            except Exception as exc:
+                logger.warning(
+                    "startup_orphan_scan_failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                    hint="Docker 不可用；如需 local 模式设 REPOPILOT_EXECUTION_BACKEND=local",
+                )
+
         logger.info(
             "api_started",
             default_model=models_config.default_model,
             task_budget_cny=models_config.budget.task_default_cny,
+            execution_backend=settings.execution_backend,
         )
         yield
         logger.info("api_stopped")

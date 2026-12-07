@@ -126,6 +126,10 @@ class EvalRunner:
     max_iterations: int = 3
     tier_warn_tokens: int = 32_000
     registry: ToolRegistry | None = None
+    # Phase 2：评测是否使用 Docker 隔离。默认 local 让 dry-run 无需容器；
+    # 真实模型评测建议开启，使结论反映生产环境的隔离行为。
+    use_docker: bool = False
+    executor_image: str = "repopilot-executor:1.0.0"
 
     def __post_init__(self) -> None:
         if self.registry is None:
@@ -139,6 +143,21 @@ class EvalRunner:
 
         recorder = InMemoryEventRecorder()
         budget = Budget(limit_cny=self.budget_cny, tier_warn_tokens=self.tier_warn_tokens)
+
+        tool_extra: dict[str, Any] = {}
+        container_manager: Any | None = None
+        container_handle: Any | None = None
+        if self.use_docker:
+            from repopilot.workspace.docker import ContainerManager, DockerExecutor
+            from repopilot.workspace.execution import ExecutionBackend
+
+            manager = ContainerManager(
+                ExecutionBackend(backend="docker", image=self.executor_image)
+            )
+            handle = manager.create(f"eval-{spec.id.replace('_', '-')}", repo_root)
+            container_manager, container_handle = manager, handle
+            tool_extra["executor"] = DockerExecutor(handle)
+
         pipeline = TaskPipeline(
             llm=self.llm_factory(spec),
             registry=self.registry or build_default_registry(),
@@ -154,9 +173,16 @@ class EvalRunner:
                 task_id=f"eval-{spec.id}",
                 issue=spec.issue,
                 workspace=workspace,
+                tool_extra=tool_extra,
             )
         finally:
             duration = time.monotonic() - started
+            # 顺序：先删容器再删工作目录
+            if container_handle is not None and container_manager is not None:
+                try:
+                    container_manager.remove(container_handle)
+                except Exception:
+                    logger.warning("eval_container_cleanup_failed", fixture=spec.id)
             try:
                 workspace.cleanup()
             except Exception:
