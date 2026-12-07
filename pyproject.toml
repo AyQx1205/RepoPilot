@@ -138,6 +138,7 @@ layers = [
     # 同时没有任何生产模块可以依赖 eval。
     "repopilot.eval",
     "repopilot.api",
+    "repopilot.worker",
     "repopilot.orchestrator",
     "repopilot.runtime",
     "repopilot.tools",
