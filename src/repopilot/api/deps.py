@@ -20,6 +20,7 @@ __all__ = [
     "LLMFactory",
     "get_llm_factory",
     "get_models_config",
+    "get_queue",
     "get_settings",
     "get_store",
     "get_task_or_404",
@@ -37,6 +38,11 @@ def get_store(request: Request) -> TaskStore:
         store = InMemoryTaskStore()
         request.app.state.store = store
     return store
+
+
+def get_queue(request: Request) -> Any | None:
+    """取任务队列。未注入表示 Phase 1 的 BackgroundTasks 模式（测试用）。"""
+    return getattr(request.app.state, "queue", None)
 
 
 def get_settings(request: Request) -> Settings:

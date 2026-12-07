@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 
 from repopilot.api.deps import (
     LLMFactory,
@@ -120,6 +120,7 @@ def _to_detail(record: TaskRecord) -> TaskDetailResponse:
 async def create_task(
     payload: CreateTaskRequest,
     background: BackgroundTasks,
+    request: Request,
     response: Response,
     store: Annotated[TaskStore, Depends(get_store)],
     settings: Annotated[Settings, Depends(get_settings)],
@@ -127,8 +128,15 @@ async def create_task(
     llm_factory: Annotated[LLMFactory, Depends(get_llm_factory)],
     trace_id: Annotated[str, Depends(get_trace_id)],
 ) -> TaskResponse:
-    """创建任务并立即返回（后台执行）。"""
+    """创建任务并立即返回。
+
+    队列模式（生产）：写 PostgreSQL + Redis 入队，Worker 独立进程消费。
+    无队列（测试）：保持 Phase 1 的 BackgroundTasks 行为，接口契约不变。
+    """
     response.headers[TRACE_HEADER] = trace_id
+    # 队列从 app.state 取，不用 Depends——FastAPI 对 Annotated[Any | None,
+    # Depends(...)] 会当成可选查询参数解析，导致队列模式静默失效。
+    queue = getattr(request.app.state, "queue", None)
 
     # 预算不能超过配置硬上限——这是防止「调用方传个天文数字把账单打爆」
     limit = payload.budget_cny or models_config.budget.task_default_cny
@@ -162,17 +170,62 @@ async def create_task(
         status=TaskStatus.PENDING,
         trace_id=trace_id,
     )
-    store.create(record)
+    if queue is not None:
+        # 队列模式：任务状态由 PostgreSQL 权威保管，Redis 只发唤醒信号。
+        # 这一步只有两次短 IO，不含任何 Agent 执行——响应时间可稳定 < 200ms。
+        from repopilot.domain.types import utc_now
+        from repopilot.infra.store import PostgresTaskStore, TaskSnapshot
 
-    background.add_task(
-        run_task,
-        record=record,
-        store=store,
-        settings=settings,
-        models_config=models_config,
-        llm_factory=llm_factory,
-        budget_cny=limit,
-    )
+        snapshot = TaskSnapshot(
+            task_id=task_id,
+            repo_url=payload.repo_url,
+            local_path=payload.local_path,
+            issue=payload.issue,
+            status=TaskStatus.PENDING,
+            config_snapshot={
+                "model": payload.model,
+                "trace_id": trace_id,
+                "prompt_version": "v1.0.0",
+            },
+            budget_cny=limit,
+            max_iterations=payload.max_iterations,
+            current_run_id=None,
+            failure_reason=None,
+            trace_id=trace_id,
+            created_at=utc_now(),
+            updated_at=utc_now(),
+            finished_at=None,
+        )
+        db = getattr(request.app.state, "db", None)
+        if db is None:
+            raise RuntimeError("队列模式必须注入 db")
+        pg_store = PostgresTaskStore(db)
+        await pg_store.create(snapshot)
+        # pending → queued 后入队，顺序不能反：先入队会让 Worker 在
+        # 状态还是 pending 时来认领，claim 失败导致任务永远不被执行。
+        await pg_store.transition(task_id, expected=TaskStatus.PENDING, new=TaskStatus.QUEUED)
+        await queue.enqueue(task_id)
+        # 响应体来自内存 record，同步状态避免返回 pending 与库中 queued 不一致
+        record.status = TaskStatus.QUEUED
+        # 响应体来自内存 record，同步状态避免返回 pending 与库中 queued 不一致
+        record.status = TaskStatus.QUEUED
+        logger.info(
+            "task_queued",
+            task_id=task_id,
+            trace_id=trace_id,
+            repo_url=payload.repo_url,
+        )
+    else:
+        store.create(record)
+        background.add_task(
+            run_task,
+            record=record,
+            store=store,
+            settings=settings,
+            models_config=models_config,
+            llm_factory=llm_factory,
+            budget_cny=limit,
+        )
 
     logger.info(
         "task_created",
@@ -277,6 +330,34 @@ async def get_task_events(
         next_seq=next_seq,
         has_more=len(events) > len(page),
     )
+
+
+@router.post("/{task_id}/cancel", status_code=status.HTTP_202_ACCEPTED, summary="取消任务")
+async def cancel_task(
+    response: Response,
+    task_id: str,
+    request: Request,
+    trace_id: Annotated[str, Depends(get_trace_id)],
+) -> dict[str, str]:
+    """协作式取消：写 Redis 标志，Worker 下一步开头检查后优雅退出。
+
+    **不 kill -9**：强杀会留下不一致的 workspace 与容器状态。
+    """
+    response.headers[TRACE_HEADER] = trace_id
+    queue = getattr(request.app.state, "queue", None)
+    if queue is None:
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": "cancel_requires_queue",
+                "message": "取消功能需要队列模式（生产配置）",
+            },
+        )
+    await queue.request_cancel(task_id)
+    logger.warning("cancel_requested_via_api", task_id=task_id, trace_id=trace_id)
+    return {"task_id": task_id, "status": "cancel_requested"}
 
 
 # ------------------------------------------------------------------ 后台执行

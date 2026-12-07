@@ -57,6 +57,8 @@ def create_app(
     models_config: ModelsConfig | None = None,
     store: TaskStore | None = None,
     llm_factory: LLMFactory | None = None,
+    queue: Any | None = None,
+    db: Any | None = None,
     configure_logs: bool = True,
 ) -> FastAPI:
     """创建 FastAPI 应用。
@@ -66,6 +68,9 @@ def create_app(
         models_config: 模型配置；省略则从 ``config/models.yaml`` 加载。
         store: 任务存储；省略则用内存实现。
         llm_factory: LLM 客户端工厂；省略则用真实百炼客户端。
+        queue: Redis 任务队列。注入后创建任务走「入队 + 独立 Worker」模式；
+            不注入则保持 Phase 1 的 BackgroundTasks 行为（测试用）。
+        db: 队列模式下的 PostgreSQL 句柄，与 queue 必须同时提供。
         configure_logs: 是否配置日志（测试可关闭以免污染输出）。
     """
     if settings is None or models_config is None:
@@ -126,6 +131,10 @@ def create_app(
     app.state.models_config = models_config
     app.state.store = store or InMemoryTaskStore()
     app.state.llm_factory = llm_factory or _default_llm_factory(settings, models_config)
+    if (queue is None) != (db is None):
+        raise ValueError("队列模式必须同时注入 queue 与 db")
+    app.state.queue = queue
+    app.state.db = db
 
     app.include_router(tasks_router)
     _register_exception_handlers(app)
