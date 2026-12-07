@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -367,3 +368,82 @@ class TestTransactionIntegrity:
         loaded = await store.get(snapshot.task_id)
         assert loaded is not None
         assert loaded.status == TaskStatus.REVIEWING
+
+
+class TestPatchEventAtomicity:
+    async def test_patch_and_events_flush_in_one_transaction(self, db: object) -> None:
+        """补丁行与事件必须同生共死——同一事务写入。"""
+        task_id = uuid4().hex
+        run_id = uuid4().hex
+        await seed_task_with_run(db, task_id, run_id)
+
+        recorder = DbEventRecorder(
+            task_id=task_id,
+            run_id=run_id,
+            db=db,  # type: ignore[arg-type]
+        )
+        recorder.set_iteration(2)
+        recorder.record(EventType.PATCH_APPLIED, payload={"file": "calc.py"})
+        recorder.buffer_patch(
+            {
+                "path": "calc.py",
+                "status": "applied",
+                "diff_text": "-return a - b\n+return a + b",
+                "added_lines": 1,
+                "removed_lines": 1,
+            }
+        )
+
+        assert await recorder.flush() == 1
+
+        from sqlalchemy import text
+
+        async with db.session() as session:  # type: ignore[attr-defined]
+            events = await session.execute(
+                text("SELECT count(*) FROM run_events WHERE run_id = :rid"),
+                {"rid": uuid.UUID(str(run_id))},
+            )
+            patches = await session.execute(
+                text("SELECT iteration, status FROM patches WHERE run_id = :rid"),
+                {"rid": uuid.UUID(str(run_id))},
+            )
+        assert events.scalar_one() == 1
+        row = patches.one()
+        assert row.iteration == 2
+        assert row.status == "applied"
+
+    async def test_flush_failure_keeps_neither_patch_nor_event(self, db: object) -> None:
+        """故意制造约束冲突：整批回滚，不能只写一半。"""
+        task_id = uuid4().hex
+        run_id = uuid4().hex
+        await seed_task_with_run(db, task_id, run_id)
+
+        recorder = DbEventRecorder(
+            task_id=task_id,
+            run_id=run_id,
+            db=db,  # type: ignore[arg-type]
+        )
+        recorder.record(EventType.PATCH_APPLIED)
+        await recorder.flush()
+
+        doomed = DbEventRecorder(
+            task_id=task_id,
+            run_id=run_id,
+            db=db,  # type: ignore[arg-type]
+            start_seq=0,  # 故意重复 seq=1，模拟崩溃恢复时的重复刷盘
+        )
+        doomed.record(EventType.PATCH_APPLIED)  # seq=1，与已落库冲突
+        doomed.buffer_patch({"path": "should_not_exist.py", "status": "applied"})
+        from sqlalchemy.exc import IntegrityError
+
+        with pytest.raises(IntegrityError):
+            await doomed.flush()
+
+        from sqlalchemy import text
+
+        async with db.session() as session:  # type: ignore[attr-defined]
+            patches = await session.execute(
+                text("SELECT count(*) FROM patches WHERE file_path = :p"),
+                {"p": "should_not_exist.py"},
+            )
+        assert patches.scalar_one() == 0

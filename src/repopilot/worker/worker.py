@@ -144,7 +144,7 @@ class Worker:
 
             workspace = self._build_workspace(snapshot)
             tool_extra, container_manager, container_handle = await self._build_execution(
-                task_id, workspace
+                task_id, workspace, recorder
             )
 
             llm = self._llm_factory()
@@ -170,6 +170,7 @@ class Worker:
                 workspace=workspace,
                 trace_id=trace_id,
                 tool_extra=tool_extra,
+                cancel_check=flag.is_set,
             )
             await recorder.flush()
 
@@ -251,13 +252,17 @@ class Worker:
         self,
         task_id: str,
         workspace: Any,
+        recorder: DbEventRecorder,
     ) -> tuple[dict[str, Any], Any | None, Any | None]:
         """构造工具执行环境（Docker 或 local）。
 
         返回 ``(tool_extra, container_manager, container_handle)``——后两者
         由调用方在 finally 中清理，不用隐藏在 dict 里。
         """
-        extra: dict[str, Any] = {"test_timeout_s": self._settings.test_timeout_s}
+        extra: dict[str, Any] = {
+            "test_timeout_s": self._settings.test_timeout_s,
+            "patch_sink": recorder.buffer_patch,
+        }
         manager: Any | None = None
         handle: Any | None = None
         if self._settings.execution_backend == "docker":

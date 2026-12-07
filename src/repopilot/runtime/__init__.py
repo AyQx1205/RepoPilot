@@ -14,6 +14,7 @@ from repopilot.runtime.loop import (
     AgentLoop,
     AgentLoopConfig,
     AgentLoopResult,
+    CancelCheck,
     ContextTrimmer,
     ToolCallRecord,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "AgentLoopConfig",
     "AgentLoopResult",
     "Budget",
+    "CancelCheck",
     "ContextTrimmer",
     "EventRecorder",
     "InMemoryEventRecorder",

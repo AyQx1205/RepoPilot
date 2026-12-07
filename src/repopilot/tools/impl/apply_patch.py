@@ -241,6 +241,23 @@ class ApplyPatchTool(Tool[ApplyPatchInput, ApplyPatchOutput]):
         # ---- 8. 原子写入 ----
         ctx.workspace.write_file(path, new_full)
 
+        # ---- 8.5 通知持久化层（Phase 3）----
+        # 回调而非直接依赖 infra——tools 层不得依赖上层/基础设施。
+        # Worker 注入 DbEventRecorder.buffer_patch，使补丁行与事件同事务落库。
+        patch_sink = ctx.extra.get("patch_sink")
+        if callable(patch_sink):
+            patch_sink(
+                {
+                    "path": path,
+                    "status": "applied",
+                    "change_type": "modify",
+                    "hunk_count": 1,
+                    "added_lines": max(0, lines_changed - 1),
+                    "removed_lines": 1,
+                    "diff_text": f"--- a/{path}\n+++ b/{path}\n-{validated.old_content}\n+{validated.new_content}",
+                }
+            )
+
         # ---- 9. 记录幂等键 ----
         if validated.idempotency_key:
             self._applied_keys.setdefault(task_id, set()).add(

@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,7 +35,14 @@ from repopilot.runtime.guard import ActionGuard
 from repopilot.tools.base import ToolContext, ToolResult
 from repopilot.tools.registry import ToolRegistry
 
-__all__ = ["AgentLoop", "AgentLoopConfig", "AgentLoopResult", "ContextTrimmer", "ToolCallRecord"]
+__all__ = [
+    "AgentLoop",
+    "AgentLoopConfig",
+    "AgentLoopResult",
+    "CancelCheck",
+    "ContextTrimmer",
+    "ToolCallRecord",
+]
 
 logger = get_logger(__name__)
 
@@ -46,6 +53,10 @@ logger = get_logger(__name__)
 # Context Assembler（步骤 1.6），但**调用时机必须由循环掌控**——每轮发请求前。
 # 循环通过这个回调注入，既保持自身职责单一，又不会漏掉裁剪时机。
 ContextTrimmer = Callable[[list[Message], int], tuple[list[Message], bool]]
+
+# 协作式取消回调：每步开头 await 一次，返回 True 则立即停止。
+# 用回调而非直接依赖 infra 的 CancelFlag——runtime 不依赖上层模块。
+CancelCheck = Callable[[], Awaitable[bool]]
 
 
 @dataclass
@@ -61,6 +72,8 @@ class AgentLoopConfig:
     repeat_threshold: int = 2
     # 上下文裁剪回调；None 表示不裁剪（仅用于单元测试与极短任务）
     context_trimmer: ContextTrimmer | None = None
+    # 协作式取消回调；None 表示不检查（单元测试与离线评测）。
+    cancel_check: CancelCheck | None = None
 
 
 @dataclass
@@ -169,6 +182,18 @@ class AgentLoop:
         # 有界循环：for + range，禁止 while True
         # ============================================================
         for step in range(1, self._config.max_steps + 1):
+            # ---- 协作式取消（每步开头检查）----
+            # 必须在预算检查前：已收到取消信号时不应再发任何模型请求，
+            # 否则用户点了取消还在烧钱。回调异常不掀翻循环——记录后继续。
+            if self._config.cancel_check is not None:
+                try:
+                    if await self._config.cancel_check():
+                        stop_reason = StopReason.CANCELLED
+                        stop_explanation = "用户取消：执行循环在下一步开始前中断"
+                        break
+                except Exception as exc:
+                    logger.warning("cancel_check_failed", error=str(exc)[:200], phase=str(phase))
+
             # ---- 停止条件：预算 / 步数 / 墙钟 ----
             # 注意：预算检查是**事前**的，只能防「连续超支」，防不了「单次调用
             # 就超支」。单次成本的上界由 LLMClient 的 32k 输入预算守卫保证

@@ -29,7 +29,7 @@ from repopilot.orchestrator.prompts import (
 )
 from repopilot.runtime.budget import Budget
 from repopilot.runtime.events import EventRecorder
-from repopilot.runtime.loop import AgentLoop, AgentLoopConfig
+from repopilot.runtime.loop import AgentLoop, AgentLoopConfig, CancelCheck
 from repopilot.tools.base import ToolContext
 from repopilot.tools.registry import ToolRegistry
 
@@ -152,6 +152,8 @@ class PhaseContext:
     # 工具级注入（Phase 2）：executor / test_timeout_s 等。
     # 显式字段而非全局变量——避免并发任务互相污染执行器。
     tool_extra: dict[str, Any] = field(default_factory=dict)
+    # 协作式取消回调（Phase 3）：每步开头检查，贯穿整条流水线。
+    cancel_check: CancelCheck | None = None
 
     def tool_ctx(self, phase: Phase, *, iteration: int = 0) -> ToolContext:
         """构造工具执行上下文。"""
@@ -176,6 +178,7 @@ class PhaseContext:
                 max_wall_clock_s=self.max_wall_clock_s,
                 prompt_version=self.prompt_version,
                 context_trimmer=self.assembler.make_trimmer(),
+                cancel_check=self.cancel_check,
             ),
         )
 

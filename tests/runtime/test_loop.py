@@ -1244,3 +1244,95 @@ class TestModelRouting:
         )
 
         assert llm.requests[0].model_override is None
+
+
+# ------------------------------------------------------------------ 协作式取消
+class TestCooperativeCancellation:
+    @pytest.mark.asyncio
+    async def test_cancel_before_first_step_makes_no_llm_call(
+        self, ws: LocalWorkspace, registry: ToolRegistry, recorder: InMemoryEventRecorder
+    ) -> None:
+        """取消必须在调模型前生效——用户点取消后不该继续烧钱。"""
+        llm = FakeLLM([make_response(content="should not be called")])
+        budget = Budget(limit_cny=10.0)
+        loop = make_loop(
+            llm,
+            registry,
+            recorder,
+            budget,
+            max_steps=5,
+            cancel_check=lambda: asyncio.sleep(0, result=True),
+        )
+        result = await loop.run(
+            phase=Phase.EXPLORE,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ToolContext(task_id="t1", workspace=ws),
+        )
+        assert result.stop_reason == StopReason.CANCELLED
+        assert result.steps_taken == 0
+        assert len(llm.requests) == 0
+
+    @pytest.mark.asyncio
+    async def test_cancel_after_two_steps_stops_loop(
+        self, ws: LocalWorkspace, registry: ToolRegistry, recorder: InMemoryEventRecorder
+    ) -> None:
+        llm = FakeLLM(
+            [
+                make_response(tool_calls=[list_files_call(0)]),
+                make_response(tool_calls=[list_files_call(1)]),
+                make_response(tool_calls=[list_files_call(2)]),
+            ]
+        )
+        budget = Budget(limit_cny=10.0)
+        state = {"count": 0}
+
+        async def check() -> bool:
+            state["count"] += 1
+            return state["count"] >= 3
+
+        loop = make_loop(
+            llm,
+            registry,
+            recorder,
+            budget,
+            max_steps=10,
+            cancel_check=check,
+        )
+        result = await loop.run(
+            phase=Phase.EXPLORE,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ToolContext(task_id="t1", workspace=ws),
+        )
+        assert result.stop_reason == StopReason.CANCELLED
+        assert result.steps_taken == 2
+        assert len(llm.requests) == 2  # 第三次检查时取消，没有第三次请求
+
+    @pytest.mark.asyncio
+    async def test_cancel_check_exception_does_not_crash_loop(
+        self, ws: LocalWorkspace, registry: ToolRegistry, recorder: InMemoryEventRecorder
+    ) -> None:
+        """取消回调异常不掀翻循环——Redis 抖动不该让任务失败。"""
+        llm = FakeLLM([make_response(content="done")])
+        budget = Budget(limit_cny=10.0)
+
+        async def broken() -> bool:
+            raise ConnectionError("redis down")
+
+        loop = make_loop(
+            llm,
+            registry,
+            recorder,
+            budget,
+            max_steps=5,
+            cancel_check=broken,
+        )
+        result = await loop.run(
+            phase=Phase.EXPLORE,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ToolContext(task_id="t1", workspace=ws),
+        )
+        assert result.stop_reason == StopReason.COMPLETED
+        assert len(llm.requests) == 1

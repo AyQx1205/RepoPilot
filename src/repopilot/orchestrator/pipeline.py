@@ -53,6 +53,7 @@ from repopilot.orchestrator.phases import (
 from repopilot.orchestrator.prompts import PROMPT_VERSION
 from repopilot.runtime.budget import Budget
 from repopilot.runtime.events import EventRecorder
+from repopilot.runtime.loop import CancelCheck
 from repopilot.tools.registry import ToolRegistry
 
 __all__ = ["IterationRecord", "PipelineConfig", "TaskPipeline", "TaskResult"]
@@ -151,6 +152,7 @@ class TaskPipeline:
         workspace: Any,
         trace_id: str | None = None,
         tool_extra: dict[str, Any] | None = None,
+        cancel_check: CancelCheck | None = None,
     ) -> TaskResult:
         """执行完整流程。
 
@@ -161,6 +163,7 @@ class TaskPipeline:
             trace_id: 链路追踪 ID。
             tool_extra: 注入到每个 ``ToolContext.extra`` 的值（如 Docker executor）。
                 用参数而非全局变量，保证并发任务互不影响。
+            cancel_check: 协作式取消回调，Agent 循环每步开头检查。
 
         Returns:
             :class:`TaskResult`。任何阶段失败都返回已有产物 + 未完成说明，
@@ -212,6 +215,7 @@ class TaskPipeline:
             fix_max_steps=self._config.fix_max_steps,
             max_wall_clock_s=self._config.max_wall_clock_s,
             tool_extra=dict(tool_extra or {}),
+            cancel_check=cancel_check,
         )
 
         # ---------------- explore / plan（有界自主）----------------

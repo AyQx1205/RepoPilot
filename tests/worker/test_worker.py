@@ -125,6 +125,7 @@ class _FakePipeline:
 
     async def run(self, **kwargs: Any) -> TaskResult:
         self.run_calls += 1
+        self.cancel_check = kwargs.get("cancel_check")
         # 真 pipeline 会在开头记 task.created；假实现也要记，
         # 否则测不到 Worker 的 flush 链路。
         from repopilot.domain.types import EventType
@@ -288,6 +289,24 @@ class TestWorkerStateFlow:
         worker = make_worker(wdb, wqueue, wsettings, fake_llm)
         await worker.process_task(snapshot.task_id)
         assert not await wqueue.is_cancelled(snapshot.task_id)
+
+    async def test_cancel_check_is_passed_to_pipeline(
+        self, wdb: Any, wqueue: Any, wsettings: Any, fake_llm: Any, monkeypatch: Any
+    ) -> None:
+        """取消回调必须贯穿到 Agent 循环，否则运行中取消不会生效。"""
+        pipelines = patch_pipeline(monkeypatch)
+        store = PostgresTaskStore(wdb)
+        snapshot = make_snapshot()
+        await store.create(snapshot)
+
+        worker = make_worker(wdb, wqueue, wsettings, fake_llm)
+        await worker.process_task(snapshot.task_id)
+
+        assert len(pipelines) == 1
+        assert pipelines[0].cancel_check is not None
+        assert await pipelines[0].cancel_check() is False
+        await wqueue.request_cancel(snapshot.task_id)
+        assert await pipelines[0].cancel_check() is True
 
 
 class TestWorkerRecovery:
