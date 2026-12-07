@@ -134,8 +134,10 @@ flowchart TD
 
 ```
 eval → api → engine → orchestrator → runtime → tools → workspace → infra
-                                        ↓
-                                    context → workspace
+                                        ↓                    ↓
+                                    context → workspace   execution
+                                                          ├─ LocalExecutor
+                                                          └─ DockerExecutor
 ```
 
 **规则**：
@@ -344,7 +346,31 @@ class Workspace(Protocol):
 2. 向量库引入额外基础设施、embedding 成本、以及**检索结果不可解释**——Agent 改错文件时你无法回答"为什么它看了这个文件"。
 3. 关键词 + 路径 + 符号 + 调用关系已覆盖主场景，且每一跳都可追溯到事件。
 
-### 2.8 基础设施层（`src/repopilot/infra/`）
+### 2.8 执行隔离层（`src/repopilot/workspace/execution.py` + `docker.py`，Phase 2 已落地）
+
+| 组件 | 职责 | 不做 |
+|---|---|---|
+| `Executor` | 命令执行协议：`run()` + `prepare_argv()` | 不解析业务语义 |
+| `LocalExecutor` | 宿主机执行；进程组级超时终止 | 不提供 OS 级隔离 |
+| `ContainerManager` | 容器创建 / 清理 / 孤儿扫描 | 不执行业务命令 |
+| `DockerExecutor` | `docker exec` 进容器执行 | 不做命令白名单（那是工具层职责） |
+| `ExecutionBackend` | 镜像 / 网络 / 资源 / 超时配置 | 不存密钥 |
+
+**为什么执行层与 Workspace 分离**：
+`Workspace` 协议负责**文件与 Git 操作**（read/write/diff），这些只在独立目录做文本处理，
+工具层已有 PathGuard 硬拦截路径逃逸。执行层负责**运行代码**——`pytest` 会 import
+仓库里的 `conftest.py`，那是来自公开仓库的任意代码，是唯一需要 OS 级隔离的地方。
+把隔离点收窄到执行层，避免每个 `read_file` 都多一次 `docker exec`。
+
+**容器安全默认**：`network=none`、根文件系统只读、不挂载 Docker Socket 与宿主机敏感目录、
+只挂载任务工作目录（rw）、`/tmp` 用 64MB tmpfs、限制内存/CPU/PIDs。
+执行环境剥离所有 `API_KEY`/`SECRET`/`TOKEN` 变量——防止 `conftest.py` 读到密钥。
+
+**失败语义**：容器丢失 / daemon 不可用 → `InfraError(retryable=False)`；
+测试失败（exit 1）→ 正常的 `CommandResult(ok=False)`。
+两者必须区分——前者是基础设施故障，后者是模型需要修的代码问题。
+
+### 2.9 基础设施层（`src/repopilot/infra/`，Phase 3）
 
 | 组件           | 职责                                          |
 | ------------ | ------------------------------------------- |
@@ -353,7 +379,7 @@ class Workspace(Protocol):
 | `logging.py` | structlog + trace_id 绑定                     |
 | `config.py`  | Pydantic Settings，密钥只从环境变量                  |
 
-### 2.9 评测层（`src/repopilot/eval/`，Phase 1 已落地）
+### 2.10 评测层（`src/repopilot/eval/`，Phase 1 已落地）
 
 原计划在 Phase 6 才做评测，**实际提前到 Phase 1**——因为「LLM 能否可靠定位并修复问题」
 是整个项目的核心假设（R20）。核心假设没验证就推进隔离、异步、上下文工程，

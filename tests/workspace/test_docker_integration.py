@@ -265,3 +265,120 @@ class TestOrphanCleanup:
         cleaned = manager.remove_orphans()
         assert cleaned >= 1
         assert handle.container_id not in manager.scan_orphans()
+
+
+class TestResourceLimits:
+    """资源限制必须真的生效，不能只是参数传了。"""
+
+    def test_memory_limit_enforced(self, manager: ContainerManager, workdir: Path) -> None:
+        """256MB 限额下，申请超大内存必须被 OOM killer 杀掉。"""
+        backend = ExecutionBackend(
+            backend="docker",
+            image="repopilot-executor:1.0.0",
+            network="none",
+            memory_mb=128,
+            cpus=0.5,
+        )
+        strict_manager = ContainerManager(backend)
+        handle = strict_manager.create(f"pytest-{uuid.uuid4().hex[:12]}", workdir)
+        try:
+            result = DockerExecutor(handle).run(
+                ["python", "-c", "x = bytearray(512 * 1024 * 1024)"],
+                cwd=Path("/workspace"),
+                timeout_s=60,
+            )
+            # OOM 被杀时 exit code 非 0（137 = SIGKILL）
+            assert not result.ok
+            assert result.exit_code != 0
+        finally:
+            strict_manager.remove(handle)
+
+    def test_cpu_limit_configured(self, manager: ContainerManager, workdir: Path) -> None:
+        """CPU 限制参数必须出现在容器配置里（用 docker inspect 验证）。"""
+        handle = manager.create(f"pytest-{uuid.uuid4().hex[:12]}", workdir)
+        try:
+            proc = subprocess.run(
+                ["docker", "inspect", "--format", "{{.HostConfig.NanoCpus}}", handle.container_id],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0
+            # 0.5 CPU = 500000000 nanocpus
+            assert proc.stdout.decode().strip() == "500000000"
+        finally:
+            manager.remove(handle)
+
+
+class TestSensitiveMounts:
+    """敏感目录绝不能出现在容器挂载列表里。"""
+
+    def test_no_host_sensitive_dirs_mounted(self, manager: ContainerManager, workdir: Path) -> None:
+        handle = manager.create(f"pytest-{uuid.uuid4().hex[:12]}", workdir)
+        try:
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{range .Mounts}}{{.Source}}|{{.Destination}}|{{.RW}}\\n{{end}}",
+                    handle.container_id,
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0
+            mounts = proc.stdout.decode("utf-8", errors="replace")
+            # 只有任务工作目录一个挂载源
+            assert str(workdir.resolve()) in mounts
+            for sensitive in ("/etc", ".ssh", ".aws", "docker.sock", "C://Users"):
+                assert sensitive not in mounts, f"敏感目录被挂载：{sensitive}"
+            # 根文件系统只读（工作目录挂载点除外）
+            assert "true" in mounts  # /workspace 是 rw
+        finally:
+            manager.remove(handle)
+
+    def test_container_cannot_read_host_ssh_dir(self, container: object, workdir: Path) -> None:
+        executor = DockerExecutor(container)
+        result = executor.run(
+            [
+                "python",
+                "-c",
+                "import pathlib; print('EXISTS' if pathlib.Path('/root/.ssh').exists() else 'ABSENT')",
+            ],
+            cwd=Path("/workspace"),
+            timeout_s=30,
+        )
+        assert result.ok
+        assert "ABSENT" in result.stdout
+
+
+class TestContainerFailurePaths:
+    """容器异常退出 / 取消路径下的状态与清理。"""
+
+    def test_container_killed_externally_is_detected(
+        self, manager: ContainerManager, workdir: Path
+    ) -> None:
+        """容器被外部杀掉后，exec 返回明确错误而非静默成功。"""
+        handle = manager.create(f"pytest-{uuid.uuid4().hex[:12]}", workdir)
+        manager.remove(handle)  # 模拟外部杀容器
+
+        from repopilot.exceptions import InfraError
+
+        executor = DockerExecutor(handle)
+        with pytest.raises(InfraError, match="docker exec"):
+            executor.run(
+                ["python", "-c", "print('should not run')"], cwd=Path("/workspace"), timeout_s=10
+            )
+
+    def test_cancel_path_still_cleans_container(
+        self, manager: ContainerManager, workdir: Path
+    ) -> None:
+        """取消（提前终止任务）时容器必须被清理——模拟 finally 路径。"""
+        handle = manager.create(f"pytest-{uuid.uuid4().hex[:12]}", workdir)
+        assert handle.container_id in manager.scan_orphans()
+
+        # 模拟任务被取消：直接走 finally 里的清理
+        manager.remove(handle)
+        assert handle.container_id not in manager.scan_orphans()

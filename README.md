@@ -4,7 +4,9 @@
 
 提交一个 Git 仓库地址和问题描述，RepoPilot 自主完成：定位问题 → 制定修复计划 → 修改代码 → 运行测试 → 生成修复报告，交由开发者审核。
 
-> **状态**：Phase 1（最小可用 Agent）开发中。设计文档见 [`docs/`](docs/)。
+> **状态**：Phase 2（Docker 执行隔离）已完成。设计文档见 [`docs/`](docs/)。
+>
+> ⚠️ 真实模型端到端评测仍需 `DASHSCOPE_API_KEY`；已完成的是 dry-run（oracle）自检满分。
 
 ---
 
@@ -18,6 +20,7 @@
 | uv | 依赖管理 |
 | Git | 2.x |
 | ripgrep | 可选，缺失时自动降级为 Python 实现 |
+| Docker Desktop | Phase 2 执行隔离需要；守护进程必须运行（可用 `local` 后端绕过，但会失去隔离） |
 
 ### 2. 安装
 
@@ -34,15 +37,36 @@ cp .env.example .env
 
 **API Key 必须在阿里云百炼控制台创建，且与 Base URL 同地域**（默认华北2·北京）。地域不匹配会直接 401。
 
-### 4. 运行
+### 4. 构建执行镜像（Docker 后端必需）
+
+```bash
+docker build -t repopilot-executor:1.0.0 -f docker/Dockerfile docker/
+```
+
+容器默认断网、只读根文件系统、无 Docker Socket，因此 pytest 必须预装进镜像。
+
+### 5. 运行
 
 ```bash
 # 启动 API 服务
-uv run uvicorn repopilot.api.app:app --reload
+.venv/Scripts/python.exe -m uvicorn repopilot.api.app:app --reload
 
-# 或使用 CLI
-uv run repopilot --help
+# dry-run 自检（不需要 API Key）
+.venv/Scripts/python.exe scripts/eval_e2e.py --dry-run
+.venv/Scripts/python.exe scripts/eval_e2e.py --dry-run --docker   # 含容器隔离
+
+# 真实模型评测（需要 DASHSCOPE_API_KEY）
+.venv/Scripts/python.exe scripts/eval_e2e.py --model qwen3.7-flash --docker --output docs/EVAL_PHASE2.md
 ```
+
+**执行后端**：默认 docker。本机没有 Docker 时可显式降级：
+
+```bash
+export REPOPILOT_EXECUTION_BACKEND=local   # Windows PowerShell: $env:REPOPILOT_EXECUTION_BACKEND="local"
+```
+
+降级后测试代码在宿主机执行，日志会记录 `task_execution_not_isolated` 告警。
+配置选 docker 但容器起不来时任务**直接失败**，不静默降级。
 
 ---
 
@@ -87,10 +111,13 @@ uv run lint-imports                # 分层依赖方向（防循环依赖）
 ## 架构
 
 ```
-api → orchestrator → runtime → tools → context → workspace → llm → infra → domain
+eval → api → orchestrator → runtime → tools → context → workspace → llm → infra → domain
+                                                          ↓
+                                                      execution
 ```
 
-依赖方向严格单向，由 `import-linter` 在 CI 强制。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+依赖方向严格单向，由 `import-linter` 在 CI 强制（`infra` 层 Phase 3 落地前由
+`tests/test_architecture.py` 用 AST 守护）。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 **阶段即权限边界**：`explore` 阶段拿不到 `apply_patch` 工具——这是防止「没看清问题就动手」的结构性保障，不依赖 prompt 约束。
 
@@ -103,7 +130,11 @@ api → orchestrator → runtime → tools → context → workspace → llm →
 | 只支持公开仓库 | `repo_url` 仅接受 `https://` 公开地址或本地路径；拒绝 `ssh://` / `git@` / `file://` |
 | 不接受 Git 凭据 | API 不提供 token / ssh_key 字段，出现即 422 |
 | 路径不可逃逸 | `PathGuard` 规范化后必须在 workspace root 之内 |
-| 不执行任意 shell | 工具层无 bash 工具；`run_tests` 走命令白名单模板 |
+| 不执行任意 shell | 工具层无 bash 工具；`run_tests` 走命令白名单模板，argv 列表无 shell |
+| 测试在容器中执行 | `pytest` 会 import 仓库的 `conftest.py`（任意代码），因此在 `network=none` + 只读根文件系统的容器中运行 |
+| 容器无敏感挂载 | 只挂载任务工作目录；无 Docker Socket、无 `~/.ssh` / `~/.aws` / `/etc` |
+| 容器资源受限 | 内存 / CPU / PIDs / 墙钟上限；孤儿容器启动时自动清理 |
+| 执行环境无密钥 | 剥离所有 `API_KEY` / `SECRET` / `TOKEN` 环境变量，恶意 `conftest.py` 读不到 |
 | 测试文件写保护 | `apply_patch` 工具层硬拦截，不依赖 prompt |
 | 密钥只从环境变量 | 配置文件只存变量名；日志层统一脱敏 |
 | 不 push 到远端 | 不提供 push 工具 |

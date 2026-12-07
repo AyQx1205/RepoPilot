@@ -315,8 +315,18 @@ class DockerExecutor:
             )
 
         stderr = proc.stderr.decode("utf-8", errors="replace")
-        # docker exec 自身的错误（如容器已删除）不是测试失败，是基础设施失败
-        if proc.returncode == 125:
+        # docker exec 自身的错误不是测试失败，是基础设施失败。
+        # **不能只看 exit code**：本机实测容器被删时 docker 返回 1（非 125），
+        # 必须同时检查 stderr 特征，否则会被误当成「测试失败」回灌给模型，
+        # 让模型以为是自己代码有问题。
+        stderr_lower = stderr.lower()
+        cli_error = (
+            proc.returncode == 125
+            or "no such container" in stderr_lower
+            or "is not running" in stderr_lower
+            or "error response from daemon" in stderr_lower
+        )
+        if cli_error:
             raise InfraError(
                 f"docker exec 失败：{stderr[:300]}",
                 code="docker_exec_failed",

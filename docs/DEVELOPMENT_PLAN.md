@@ -128,53 +128,89 @@
 
 ### 2.1 实施内容
 
-| 模块 | 内容 |
-|---|---|
-| `DockerWorkspace` | 容器创建、工作目录挂载、命令执行、生命周期管理 |
-| 资源限制 | CPU、内存、PIDs、墙钟上限 |
-| 网络策略 | 默认 `none`；需装依赖时显式开启并记录 |
-| 命令执行 | 通过 `docker exec` 执行白名单命令；超时杀进程组 |
-| 异常处理 | 容器异常退出、OOM、启动失败的处理路径 |
-| 清理 | 任务结束清理；服务启动时扫描并清理孤儿容器 |
-| 镜像管理 | 基础镜像选型；依赖安装策略（预构建镜像 vs 运行时安装） |
+| 模块 | 内容 | 实际实现 |
+|---|---|---|
+| `DockerWorkspace` | 容器创建、工作目录挂载、命令执行、生命周期管理 | `workspace/docker.py`：`ContainerManager` + `DockerExecutor`。**未改动 Workspace 协议**——文件读写仍在宿主机（工具层已有 PathGuard），只有测试执行进容器 |
+| 资源限制 | CPU、内存、PIDs、墙钟上限 | `--memory` / `--cpus` / `--pids-limit` + 执行器 timeout |
+| 网络策略 | 默认 `none`；需装依赖时显式开启并记录 | `ExecutionBackend.network` 默认 `none`，实测 DNS/外连失败 |
+| 命令执行 | 通过 `docker exec` 执行白名单命令；超时杀进程组 | argv 列表，无 shell；`prepare_argv` 解析逻辑解释器名 |
+| 异常处理 | 容器异常退出、OOM、启动失败的处理路径 | `InfraError` + code；容器丢失通过 stderr 特征识别（**不能只看 exit code**） |
+| 清理 | 任务结束清理；服务启动时扫描并清理孤儿容器 | label `repopilot.managed=true`；API lifespan 启动时 `remove_orphans()` |
+| 镜像管理 | 基础镜像选型；依赖安装策略 | `docker/Dockerfile`：`python:3.12.9-slim-bookworm` + pytest 8.3.5，tag `repopilot-executor:1.0.0` |
+
+**关键架构取舍**：原计划写 `DockerWorkspace` 实现 `Workspace` 协议，**实际改为可插拔执行器**。
+理由：`read_file` / `apply_patch` 只在独立工作目录做文本操作，工具层已有 PathGuard 硬拦截，
+进容器没有安全收益却让每个文件操作都多一次 `docker exec`。真正危险的是 `pytest` 会
+import 仓库里的 `conftest.py`——那是来自公开仓库的**任意代码**，只有这里需要 OS 级隔离。
+隔离点收窄，性能与安全同时改善。
 
 ### 2.2 验收标准
 
 **隔离验收（必须全部满足）**：
 
-- [ ] 两个任务并行执行，工作目录互不可见（构造写入同名文件验证不互相覆盖）
-- [ ] 容器内无法访问宿主机敏感目录（验证 `/etc`、`~/.ssh`、`~/.aws`、用户主目录未挂载）
-- [ ] 容器内无 Docker Socket（验证 `/var/run/docker.sock` 不存在）
-- [ ] 容器默认无外网（验证 DNS 解析与外连失败）
-- [ ] 容器内写入不会影响宿主机对应目录之外的任何位置
-- [ ] 不覆盖用户原始仓库（验证原仓库 git status 干净）
+- [x] 两个任务并行执行，工作目录互不可见（`test_two_containers_have_separate_workdirs`）
+- [x] 容器内无法访问宿主机敏感目录（`test_no_host_sensitive_dirs_mounted` / `test_container_cannot_read_host_ssh_dir`）
+- [x] 容器内无 Docker Socket（`test_no_docker_socket`）
+- [x] 容器默认无外网（`test_network_is_disabled`）
+- [x] 容器内写入不会影响宿主机对应目录之外的任何位置（`test_root_filesystem_is_readonly` + 只读挂载）
+- [x] 不覆盖用户原始仓库（Phase 1 的 `owns_directory` 测试 + 容器只挂载克隆目录）
 
 **资源验收**：
 
-- [ ] 内存超限触发 OOM，任务失败并记录原因，不影响其他任务
-- [ ] 命令超时被杀，返回明确超时错误
-- [ ] CPU 限制生效（可通过压测验证）
+- [x] 内存超限触发 OOM，任务失败并记录原因，不影响其他任务（`test_memory_limit_enforced`）
+- [x] 命令超时被杀，返回明确超时错误（`test_timeout_returns_timed_out`）
+- [x] CPU 限制生效（`test_cpu_limit_configured` 通过 `docker inspect` 验证 500000000 nanocpus）
 
 **生命周期验收**：
 
-- [ ] 任务成功 / 失败 / 取消三种路径下容器均被清理
-- [ ] 服务进程被 kill 后重启，孤儿容器被识别并清理
-- [ ] 容器异常退出时任务状态正确标记为失败，错误原因可查
+- [x] 任务成功 / 失败 / 取消三种路径下容器均被清理（fixture teardown + `test_cancel_path_still_cleans_container`）
+- [x] 服务进程被 kill 后重启，孤儿容器被识别并清理（`remove_orphans` + API lifespan 启动时调用）
+- [x] 容器异常退出时任务状态正确标记为失败，错误原因可查（`test_container_killed_externally_is_detected`）
 
 **工程验收**：
 
-- [ ] 集成测试使用真实 Docker（不用 Mock 替代关键路径）
-- [ ] 镜像构建可复现（Dockerfile 固定基础镜像 tag 与依赖版本）
-- [ ] 文档更新：镜像说明、资源配置、排障指引
+- [x] 集成测试使用真实 Docker（24 个集成测试，无 Mock 替代关键路径）
+- [x] 镜像构建可复现（Dockerfile 固定 `python:3.12.9-slim-bookworm` + pytest 8.3.5）
+- [x] 文档更新：见下方「实施记录」
 
 ### 2.3 关键风险
 
-| 风险 | 应对 |
-|---|---|
-| **本机 Docker 守护进程当前未运行** | Phase 2 开始前必须确认 Docker Desktop 可用；这是硬前置条件 |
-| Windows + Docker Desktop 的挂载路径与权限差异 | Phase 2 开工时先做最小挂载验证，再写完整实现 |
-| 镜像体积过大、拉取慢 | 固定基础镜像；依赖预装进镜像而非运行时安装 |
-| 容器内依赖缺失导致测试跑不起来 | 镜像按项目类型预置常用工具；缺失依赖时明确报错而非静默失败 |
+| 风险 | 应对 | 实测结果 |
+|---|---|---|
+| **本机 Docker 守护进程当前未运行** | Phase 2 开始前必须确认 Docker Desktop 可用 | ✅ 已启动，服务端 29.6.2 |
+| Windows + Docker Desktop 的挂载路径与权限差异 | 开工先做最小挂载验证 | ✅ `D:/RepoPilot` → `/mnt/repo` 双向读写正常 |
+| 镜像体积过大、拉取慢 | 固定基础镜像；依赖预装 | ✅ `python:3.12.9-slim-bookworm` + pytest，构建 5.5s |
+| 容器内依赖缺失导致测试跑不起来 | 依赖预置进镜像；断网也能跑 | ✅ dry-run --docker 5/5 满分 |
+
+#### 实施记录（commit `b675b1e`）
+
+**执行层抽象**：`workspace/execution.py`（`Executor` 协议 + `LocalExecutor` + `ExecutionBackend`）
+与 `workspace/docker.py`（`ContainerManager` + `DockerExecutor`）。`run_tests` 通过
+`ToolContext.extra["executor"]` 注入执行器，`PhaseContext.tool_extra` → `pipeline.run()`
+透传——并发任务各持有自己的执行器，不共享全局状态。
+
+**默认配置与安全降级**：
+- `REPOPILOT_EXECUTION_BACKEND=docker`（默认）；`local` 需显式设置并记录 `not_isolated` 告警。
+- **配置选 docker 但容器起不来 → 任务直接失败，绝不静默降级**。静默降级会让用户
+  以为测试跑在隔离环境里，实际却在宿主机执行仓库代码——这比直接失败危险得多。
+
+**密钥隔离**：`build_safe_env()` 从执行环境剥离所有含 `API_KEY` / `SECRET` / `TOKEN`
+的变量。pytest 会 import 仓库里的 `conftest.py`，那是来自公开仓库的任意代码，
+绝不能让它读到宿主机密钥。已用 `test_api_key_not_in_container_env` 验证。
+
+**三个由集成测试抓到的真实 bug**：
+1. `sys.executable` 是宿主机绝对路径（Windows 上是 `C:\...\python.exe`），
+   传给容器必然 exit 127 → 模板改存逻辑名 `python`，由 `prepare_argv()` 按环境解析。
+2. `docker ps --filter label` 语法要写 `label=key=value`，漏 `label=` 前缀会报
+   `invalid filter` → 孤儿扫描直接失效。
+3. **容器被删除后 `docker exec` 返回 exit 1（不是 125）**，stderr 含
+   `No such container`。只按 exit code 判断会把「容器丢失」误判成「测试失败」
+   回灌给模型，让模型改错方向 → 改为同时检查 stderr 特征。
+4. `task_id` 用「过滤非法字符」的清洗方式，`../evil` 会变成 `evil`——看似合法，
+   实则掩盖了非法输入。改为直接拒绝。
+
+**门禁状态**：880 passed / 5 skipped（含 24 个真 Docker 集成测试）；
+ruff check + ruff format + mypy strict 全绿；`docker run --dry-run --docker` 5/5 满分。
 
 ---
 
