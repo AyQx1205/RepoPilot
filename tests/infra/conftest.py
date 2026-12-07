@@ -24,26 +24,25 @@ def should_skip() -> bool:
 
 @pytest.fixture
 async def db() -> AsyncIterator[Database]:
+    """每个测试前清空全部业务表，保证独立；连不上直接失败（不静默跳过）。"""
     handle = make_session_factory(os.environ.get("REPOPILOT_DATABASE_URL", DEFAULT_URL))
-    # 先验证连通性；连不上直接失败（不静默跳过）
     async with handle.session() as session:
         await session.execute(text("SELECT 1"))
-    yield handle
-    await handle.close()
-
-
-@pytest.fixture
-async def session(db: Database) -> AsyncIterator[AsyncSession]:
-    """每个测试前清空全部业务表，保证独立。"""
-    async with db.session() as s:
-        await s.execute(
+        await session.execute(
             text(
                 "TRUNCATE TABLE tool_calls, llm_calls, test_results, patches, "
                 "run_events, task_runs, artifacts, workspaces, tasks, "
                 "prompt_versions RESTART IDENTITY CASCADE"
             )
         )
-        await s.commit()
+        await session.commit()
+    yield handle
+    await handle.close()
+
+
+@pytest.fixture
+async def session(db: Database) -> AsyncIterator[AsyncSession]:
+    async with db.session() as s:
         yield s
         await s.rollback()
 
