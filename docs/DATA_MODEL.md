@@ -1,7 +1,8 @@
 # RepoPilot 数据模型设计
 
 > 版本：v0.1（Phase 0 初稿）
-> 状态：设计稿，未实现。Phase 3 落地时以本文档为基准，变更需同步更新本文。
+> 状态：**Phase 3 已按本文档落地**（10 张表 + Alembic 首版迁移）。
+> 实现见 `src/repopilot/infra/db/models.py`；变更需同步更新本文与实际迁移。
 > 约定：所有表使用 UUID 主键；时间戳统一 `TIMESTAMPTZ`（UTC 存储）；JSON 字段统一 `JSONB`。
 
 ---
@@ -473,5 +474,27 @@ stateDiagram-v2
 
 ## 七、待核实清单
 
-- SQLAlchemy 2.0 对 `JSONB` 在 SQLite 上的兼容写法 `[待核实: Phase 3 引入 PostgreSQL 时查阅 SQLAlchemy 官方文档 dialect 章节]`
-- Alembic 对已有 `schema.sql` 的 autogenerate 行为 `[待核实: Phase 3 实测]`
+- ~~SQLAlchemy 2.0 对 `JSONB` 在 SQLite 上的兼容写法~~ → Phase 3 直接使用 PostgreSQL，
+  不再需要 SQLite 兼容层，此项作废
+- ~~Alembic 对已有 `schema.sql` 的 autogenerate 行为~~ → Phase 3 实测：全新库
+  autogenerate 生成 10 张表迁移，`upgrade head` 一次通过，无手写 DDL
+
+---
+
+## 八、Phase 3 落地备注
+
+1. **状态列用 `VARCHAR(32)` 而非 PG ENUM**：新增状态（如 `retrying`）不需
+   `ALTER TYPE`（那会锁表），迁移成本为零。代价是失去数据库层枚举校验，
+   校验由 `infra/state_machine.py` 在应用层做，并有测试覆盖非法流转。
+2. **`workspaces` 表由 Worker 写入**：执行前 `register_workspace()`（含
+   `root_path`/`container_id`/`image`/`network_mode`），`finally` 里
+   `destroy_workspace()`。服务重启时 `sweep_stale_workspaces()` 扫
+   `status != destroyed` 的行删目录——**只删 workspace root 之下的路径**，
+   用户本地仓库即使登记过也不删（与 Phase 1 的 `owns_directory` 同一条红线）。
+3. **`patches` 与 `run_events` 同事务**：`DbEventRecorder.flush()` 在单事务里
+   写两张表。分两个事务会在进程崩溃时留下「有补丁没事件」或反之的不一致，
+   事后无法判断代码到底改没改。有约束冲突整批回滚的测试。
+4. **事件 `seq` 按 run 递增且唯一**（`uq_run_seq`）：服务重启后由
+   `start_seq = max(seq)+1` 续上，避免撞唯一约束。
+5. **测试库隔离**：集成测试连 `repopilot_test`，测试会 `TRUNCATE` 全表，
+   与开发库 `repopilot` 物理隔离。

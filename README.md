@@ -4,7 +4,7 @@
 
 提交一个 Git 仓库地址和问题描述，RepoPilot 自主完成：定位问题 → 制定修复计划 → 修改代码 → 运行测试 → 生成修复报告，交由开发者审核。
 
-> **状态**：Phase 2（Docker 执行隔离）已完成。设计文档见 [`docs/`](docs/)。
+> **状态**：Phase 3（异步任务系统）已完成。设计文档见 [`docs/`](docs/)。
 >
 > ⚠️ 真实模型端到端评测仍需 `DASHSCOPE_API_KEY`；已完成的是 dry-run（oracle）自检满分。
 
@@ -20,7 +20,7 @@
 | uv | 依赖管理 |
 | Git | 2.x |
 | ripgrep | 可选，缺失时自动降级为 Python 实现 |
-| Docker Desktop | Phase 2 执行隔离需要；守护进程必须运行（可用 `local` 后端绕过，但会失去隔离） |
+| Docker Desktop | 执行隔离 + PostgreSQL/Redis 需要；守护进程必须运行（可用 `local` 后端绕过隔离，但数据库与队列仍要 Docker） |
 
 ### 2. 安装
 
@@ -45,18 +45,51 @@ docker build -t repopilot-executor:1.0.0 -f docker/Dockerfile docker/
 
 容器默认断网、只读根文件系统、无 Docker Socket，因此 pytest 必须预装进镜像。
 
-### 5. 运行
+### 5. 启动基础设施
+
+```bash
+docker compose up -d          # PostgreSQL 16 (5433) + Redis 7 (6380)
+
+# 应用数据库迁移（首次或升级后，幂等）
+.venv/Scripts/python.exe -m alembic upgrade head
+```
+
+端口用 5433/6380 是为了避开本机可能已占用的 5432/6379。
+
+### 6. 运行
 
 ```bash
 # 启动 API 服务
 .venv/Scripts/python.exe -m uvicorn repopilot.api.app:app --reload
+
+# 启动 Worker（独立进程，必须另开一个终端）
+.venv/Scripts/python.exe -m repopilot.cli_worker --worker-id worker-1
+```
+
+**API 与 Worker 必须分开进程运行**：API 只负责接收请求、写库、入队；
+Worker 负责认领并执行 Agent。任务状态权威在 PostgreSQL，Redis 只做唤醒，
+丢消息不影响正确性（Worker 启动时会重新入队 `queued` 任务）。
 
 # dry-run 自检（不需要 API Key）
 .venv/Scripts/python.exe scripts/eval_e2e.py --dry-run
 .venv/Scripts/python.exe scripts/eval_e2e.py --dry-run --docker   # 含容器隔离
 
 # 真实模型评测（需要 DASHSCOPE_API_KEY）
-.venv/Scripts/python.exe scripts/eval_e2e.py --model qwen3.7-flash --docker --output docs/EVAL_PHASE2.md
+.venv/Scripts/python.exe scripts/eval_e2e.py --model qwen3.7-flash --docker --output docs/EVAL_PHASE3.md
+```
+
+### 任务接口
+
+```bash
+# 创建任务（返回 < 200ms，不等待执行；立即入队）
+curl -X POST localhost:8000/api/v1/tasks -H 'Content-Type: application/json' \
+  -d '{"repo_url":"https://github.com/psf/requests","issue":"..."}'
+
+curl localhost:8000/api/v1/tasks/{id}            # 查询状态（< 100ms）
+curl localhost:8000/api/v1/tasks/{id}/events     # 执行轨迹（从事件表派生）
+curl -X POST localhost:8000/api/v1/tasks/{id}/cancel   # 取消（30s 内生效）
+curl -X POST localhost:8000/api/v1/tasks/{id}/approve  # 人工审核：通过 → completed
+curl -X POST localhost:8000/api/v1/tasks/{id}/reject   # 人工审核：打回 → queued 重跑
 ```
 
 **执行后端**：默认 docker。本机没有 Docker 时可显式降级：
@@ -97,7 +130,7 @@ default_model: qwen3.7-flash   # 可选 qwen3.8-flash / qwen4-max
 ## 质量门禁
 
 ```bash
-uv run pytest                      # 单元 + 集成测试
+uv run pytest                      # 单元 + 集成测试（需 docker compose 起的 PG/Redis）
 uv run ruff check .                # Lint
 uv run ruff format --check .       # 格式
 uv run mypy src                    # 类型检查
@@ -106,18 +139,20 @@ uv run lint-imports                # 分层依赖方向（防循环依赖）
 
 **不允许**为通过检查而加 `# type: ignore` 掩盖真实错误、跳过失败测试、删测试或降低通过线。
 
+**测试数据库隔离**：集成测试固定连 `repopilot_test`（不是开发库 `repopilot`）。
+测试会 `TRUNCATE` 全部业务表，`tests/conftest.py` 会拒绝库名不以 `_test` 结尾的
+连接，并在会话开始时自动执行 `alembic upgrade head`。
+
 ---
 
 ## 架构
 
 ```
-eval → api → orchestrator → runtime → tools → context → workspace → llm → infra → domain
-                                                          ↓
-                                                      execution
+eval → api → worker → orchestrator → runtime → tools → context → workspace → llm → infra → domain
 ```
 
-依赖方向严格单向，由 `import-linter` 在 CI 强制（`infra` 层 Phase 3 落地前由
-`tests/test_architecture.py` 用 AST 守护）。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+依赖方向严格单向，由 `import-linter` 的 3 个契约在 CI 强制，另有
+`tests/test_architecture.py` 用 AST 做第二道防线。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 **阶段即权限边界**：`explore` 阶段拿不到 `apply_patch` 工具——这是防止「没看清问题就动手」的结构性保障，不依赖 prompt 约束。
 

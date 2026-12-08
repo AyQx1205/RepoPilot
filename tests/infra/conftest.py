@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from repopilot.infra.db.models import TaskModel
 from repopilot.infra.db.session import Database, make_session_factory
 
-DEFAULT_URL = "postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot"
+DEFAULT_URL = "postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot_test"
 REDIS_URL = os.environ.get("REPOPILOT_REDIS_URL", "redis://localhost:6380/0")
 
 

@@ -16,7 +16,7 @@ from repopilot.infra.store import PostgresTaskStore, TaskSnapshot
 from repopilot.orchestrator.pipeline import TaskResult
 from repopilot.worker.worker import Worker, WorkerConfig
 
-DEFAULT_DB = "postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot"
+DEFAULT_DB = "postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot_test"
 
 
 @pytest.fixture
@@ -365,6 +365,54 @@ class TestWorkerRecovery:
 
         assert await worker.recover_orphans() == (0, 1)
         assert await worker.recover_orphans() == (0, 0)
+
+
+class TestStaleWorkspaceSweep:
+    async def test_sweep_removes_orphan_dir_inside_root(
+        self, wdb: Any, wqueue: Any, wsettings: Any, fake_llm: Any
+    ) -> None:
+        store = PostgresTaskStore(wdb)
+        snapshot = make_snapshot()
+        await store.create(snapshot)
+        await store.claim(snapshot.task_id)
+
+        from pathlib import Path as _Path
+
+        root = _Path(wsettings.workspace_root)
+        orphan = root / "task-orphan"
+        orphan.mkdir(parents=True)
+        (orphan / "calc.py").write_text("x = 1\n", encoding="utf-8")
+        await store.register_workspace(
+            snapshot.task_id, root_path=str(orphan), workspace_type="local"
+        )
+
+        worker = make_worker(wdb, wqueue, wsettings, fake_llm)
+        swept = await worker.sweep_stale_workspaces()
+
+        assert swept == 1
+        assert not orphan.exists()
+        assert await store.list_live_workspaces() == []
+
+    async def test_sweep_never_deletes_user_repo_outside_root(
+        self, wdb: Any, wqueue: Any, wsettings: Any, fake_llm: Any, tmp_path: Any
+    ) -> None:
+        """安全红线：用户本地仓库登记过也不能删。"""
+        store = PostgresTaskStore(wdb)
+        snapshot = make_snapshot()
+        await store.create(snapshot)
+
+        user_repo = tmp_path / "my-own-repo"
+        user_repo.mkdir()
+        (user_repo / "main.py").write_text("print(1)\n", encoding="utf-8")
+        await store.register_workspace(
+            snapshot.task_id, root_path=str(user_repo), workspace_type="local"
+        )
+
+        worker = make_worker(wdb, wqueue, wsettings, fake_llm)
+        await worker.sweep_stale_workspaces()
+
+        assert user_repo.exists(), "用户本地仓库被误删"
+        assert (user_repo / "main.py").exists()
 
 
 class TestPipelineCancelled:

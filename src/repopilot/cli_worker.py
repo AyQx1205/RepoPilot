@@ -48,7 +48,8 @@ async def run_worker(args: argparse.Namespace) -> int:
 
     # 启动即恢复：进程重启后处理遗留任务
     requeued, failed = await worker.recover_orphans()
-    logger.info("worker_recovery_done", requeued=requeued, failed=failed)
+    swept = await worker.sweep_stale_workspaces()
+    logger.info("worker_recovery_done", requeued=requeued, failed=failed, workspaces_swept=swept)
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

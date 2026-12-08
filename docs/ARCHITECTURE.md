@@ -133,12 +133,16 @@ flowchart TD
 ### 1.2 依赖方向（严格单向）
 
 ```
-eval → api → engine → orchestrator → runtime → tools → workspace → infra
+eval → api → worker → orchestrator → runtime → tools → context → workspace → llm → infra → domain
                                         ↓                    ↓
                                     context → workspace   execution
                                                           ├─ LocalExecutor
                                                           └─ DockerExecutor
 ```
+
+`infra` 内部：`db/`（PostgreSQL + Alembic）、`queue.py`（Redis 唤醒 + 取消标志）、
+`events.py`（事件缓冲与事务落库）、`store.py`（任务状态机持久化）、
+`state_machine.py`（合法流转表）。
 
 **规则**：
 
@@ -153,11 +157,12 @@ eval → api → engine → orchestrator → runtime → tools → workspace →
 
 **防循环依赖**：用 `import-linter` 在 CI 中固化契约（见 DEVELOPMENT_PLAN 质量门禁）。
 
-> **当前状态**：`repopilot.infra`（Phase 3）与 `repopilot.engine`（Phase 3）尚未落地，
-> `lint-imports` 会报 `Missing layer` 而无法运行。在它们落地前，
-> 由 `tests/test_architecture.py` 用 AST 独立实现同一份契约（层顺序直接读
-> `pyproject.toml`，避免两处漂移），覆盖函数体内延迟 import 与相对 import
-> 越界，并已用变异验证确认能精准拦截违规。
+> **当前状态**：`repopilot.infra` 与 `repopilot.worker` 已在 Phase 3 落地，
+> `lint-imports` 的 3 个契约全部 KEPT（含「生产模块不得依赖 eval」）。
+> `tests/test_architecture.py` 的 AST 检查保留为第二道防线——它读的是
+> `pyproject.toml` 里的层顺序，避免两处漂移；已用变异验证确认能精准拦截违规。
+> `repopilot.engine` 尚未创建（Task Engine 的职责已由 `worker` 承担，
+> 是否需要独立 engine 层待 Phase 5 决定）。
 
 ---
 
@@ -170,7 +175,7 @@ eval → api → engine → orchestrator → runtime → tools → workspace →
 | `app.py`           | FastAPI 应用装配、生命周期、中间件  | 不含业务逻辑      |
 | `routes/tasks.py`  | 任务创建、列表、详情、取消          | 不直接操作 DB 细节 |
 | `routes/events.py` | 执行轨迹查询、SSE 推送          | 不解析事件内容     |
-| `routes/review.py` | 人工审核（approve / reject） | 不绕过状态机      |
+| `routes/tasks.py` | 任务 CRUD + 取消 + 人工审核（approve / reject） | 不绕过状态机 |
 | `schemas.py`       | 请求响应 Pydantic 模型       | 不复用 ORM 模型  |
 | `deps.py`          | 依赖注入（DB session、配置）    | 不含全局可变状态    |
 
@@ -370,14 +375,33 @@ class Workspace(Protocol):
 测试失败（exit 1）→ 正常的 `CommandResult(ok=False)`。
 两者必须区分——前者是基础设施故障，后者是模型需要修的代码问题。
 
-### 2.9 基础设施层（`src/repopilot/infra/`，Phase 3）
+### 2.9 基础设施层（`src/repopilot/infra/`，Phase 3 已落地）
 
-| 组件           | 职责                                          |
-| ------------ | ------------------------------------------- |
-| `llm/`       | LLM Client：协议定义、OpenAI 兼容实现、重试、成本、prompt 加载 |
-| `db/`        | SQLAlchemy 引擎、session、模型、迁移                 |
-| `logging.py` | structlog + trace_id 绑定                     |
-| `config.py`  | Pydantic Settings，密钥只从环境变量                  |
+| 组件 | 职责 |
+|---|---|
+| `db/base.py` | `DeclarativeBase` + 命名约定（约束名可预测，迁移 diff 稳定） |
+| `db/models.py` | 10 张表的 ORM 模型；**不定义 `relationship()`**，全部显式 join（避免 async 惰性加载抛 `MissingGreenlet`） |
+| `db/session.py` | 异步引擎与 session 工厂；`Database` 支持 `session()` 上下文 |
+| `store.py` | `PostgresTaskStore` + `TaskSnapshot` DTO；`claim()`（queued→running 条件更新）、`transition()`（状态机校验）、`register_workspace()`/`destroy_workspace()` |
+| `queue.py` | `TaskQueue`（LPUSH/BRPOP 唤醒，去重键，取消标志）+ `CancelFlag`（Redis 跨进程 + 进程内 Event） |
+| `events.py` | `DbEventRecorder`：同步 `record()` 缓冲 + 异步 `flush()` 在**单事务**写 `run_events` 与 `patches` |
+| `state_machine.py` | 合法状态流转表；`failed` 不是终态（retryable 可重排），`completed`/`cancelled` 无出边 |
+
+> `llm/` 与 `logging.py` / `config.py` 位于 `src/repopilot/` 顶层而**不在** `infra/` 内，
+> 因为它们是被多层直接依赖的横切能力，放进 infra 会制造反向依赖。
+
+### 2.9.1 Worker 层（`src/repopilot/worker/`，Phase 3 已落地）
+
+| 组件 | 职责 |
+|---|---|
+| `worker.py` | 认领（PG 条件更新 + rowcount）、执行（复用 `TaskPipeline`）、状态流转、恢复（queued 重排 / running 标失败）、僵尸目录清扫 |
+| `retry.py` | 重试决策只看 `RepoPilotError.retryable`；未预期异常不重试（避免放大未知破坏） |
+| `cli_worker.py` | 独立进程入口，与 API 分离部署 |
+
+**取消的实时性**：Worker 把 Redis 取消标志桥接成 `threading.Event`（1s 轮询），
+供 `subprocess` / `docker exec` 所在的工作线程读取；Agent 循环内的模型请求
+则以 `asyncio.wait(timeout=1s)` 轮询取消并取消 task。`CommandResult` 区分
+成功 / 超时 / 取消三态，取消不会被当成「测试失败」回灌给模型。
 
 ### 2.10 评测层（`src/repopilot/eval/`，Phase 1 已落地）
 
@@ -717,7 +741,8 @@ flowchart TD
 | GET | `/api/v1/tasks` | 任务列表（分页 + 状态过滤） | 200 |
 | GET | `/api/v1/tasks/{id}` | 任务详情 | 200 / 404 |
 | POST | `/api/v1/tasks/{id}/cancel` | 取消任务 | 202 / 409 |
-| POST | `/api/v1/tasks/{id}/review` | 人工审核（approve / reject） | 200 / 409 |
+| POST | `/api/v1/tasks/{id}/approve` | 审核通过：reviewing → completed | 200 / 409 |
+| POST | `/api/v1/tasks/{id}/reject` | 审核打回：reviewing → queued（新 attempt 重跑） | 200 / 409 |
 
 ### 6.2 执行过程与产出
 
@@ -800,10 +825,11 @@ GET /api/v1/tasks/{id}
 
 ```json
 POST /api/v1/tasks/{id}/review
-{"action": "approve", "comment": "修复正确，测试通过"}
+POST /api/v1/tasks/{id}/approve          # 通过
+POST /api/v1/tasks/{id}/reject           # 打回重跑
 → 200 {"status": "completed"}
 
-{"action": "reject", "comment": "改动过大，请缩小范围", "rerun": true}
+# 打回后任务回到 queued，Worker 以新 attempt 重新执行
 → 200 {"status": "queued", "new_attempt": 2}
 ```
 

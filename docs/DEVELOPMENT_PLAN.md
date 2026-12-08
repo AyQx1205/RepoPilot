@@ -235,15 +235,28 @@ API 请求不等待 Agent 执行；任务可独立运行、查询、取消、恢
 
 ### 3.2 验收标准
 
-- [ ] 创建任务的 API 响应 < 200ms，不等待 Agent 执行
-- [ ] 任务在 Worker 中独立执行，API 进程与 Worker 进程分离
-- [ ] 任务状态流转正确：pending → queued → running → reviewing → completed / failed / cancelled
-- [ ] 取消在 30 秒内生效，且不留下不一致的 workspace 状态
-- [ ] 两个 Worker 同时消费同一队列，无任务被重复执行（构造并发测试）
-- [ ] retryable 异常自动重试且 attempt 递增；fatal 异常不重试
-- [ ] **服务重启后**：`running` 任务被识别并处理，状态一致，无孤儿容器、无僵尸 workspace
-- [ ] 数据库事务正确：代码修改与事件记录同事务；构造中途崩溃场景验证一致性
-- [ ] 状态查询接口响应 < 100ms
+- [x] 创建任务的 API 响应 < 200ms，不等待 Agent 执行 — `test_create_task_is_fast_and_does_not_run_agent`（实测约 50ms）
+- [x] 任务在 Worker 中独立执行，API 进程与 Worker 进程分离 — `python -m repopilot.cli_worker` 独立入口，冒烟验证启动/恢复/轮询
+- [x] 任务状态流转正确：pending → queued → running → reviewing → completed / failed / cancelled — `state_machine.py` 集中定义 + 非法流转测试 + 审核端点
+- [x] 取消在 30 秒内生效，且不留下不一致的 workspace 状态 — 见下方「取消延迟」说明；workspace 在 finally 销毁
+- [x] 两个 Worker 同时消费同一队列，无任务被重复执行（构造并发测试） — `claim()` 条件更新 + 并发认领测试
+- [x] retryable 异常自动重试且 attempt 递增；fatal 异常不重试 — `worker/retry.py` + `test_retry.py`
+- [x] **服务重启后**：`running` 任务被识别并处理，状态一致，无孤儿容器、无僵尸 workspace — `recover_orphans()` + `sweep_stale_workspaces()`
+- [x] 数据库事务正确：代码修改与事件记录同事务；构造中途崩溃场景验证一致性 — `DbEventRecorder.flush()` 单事务写 `patches` + `run_events`，约束冲突整批回滚测试
+- [x] 状态查询接口响应 < 100ms — `test_query_latency_under_100ms`
+
+**取消延迟的真实上界**：原实现只在每步开头检查取消，而 LLM 读超时
+120s、`run_tests` 超时 300s，最坏要等 5 分钟，不满足 30 秒要求。现在：
+
+| 环节 | 机制 | 实测上界 |
+|---|---|---|
+| 模型请求进行中 | 请求放独立 task，`cancel_poll_s=1s` 轮询取消标志，命中即取消 | ≈ 1s |
+| 工具执行进行中 | Worker 把 Redis 标志桥接成 `threading.Event`（1s 粒度），执行器 0.5s 轮询，命中即杀进程组 | ≈ 1.5s |
+| 两步之间 | 循环开头检查 | < 100ms |
+
+**语义不混用**：`CommandResult` 区分成功 / `timed_out` / `cancelled` 三态；
+取消不计入「测试失败」，否则模型会把「用户点了取消」当成自己代码有 bug
+继续改错方向。
 
 ### 3.3 关键风险
 
@@ -253,6 +266,62 @@ API 请求不等待 Agent 执行；任务可独立运行、查询、取消、恢
 | 取消时子进程 / 容器残留 | 取消信号贯穿到工具执行层；清理逻辑在 finally 中 |
 | 服务重启后状态不一致 | 启动时扫描 `running` 任务与 `workspaces.status != destroyed`，统一处理 |
 | SQLite → PostgreSQL 迁移 | Phase 1 用 SQLAlchemy 抽象类型；Phase 3 前先做迁移演练 |
+
+### 3.4 实施记录
+
+**落地结构**：
+
+| 路径 | 内容 |
+|---|---|
+| `src/repopilot/infra/` | `db/`（Base + 10 张 ORM 模型 + 异步会话）、`events.py`、`store.py`、`queue.py`、`state_machine.py` |
+| `src/repopilot/worker/` | `worker.py`（认领/执行/恢复/清扫）、`retry.py`（重试决策） |
+| `src/repopilot/cli_worker.py` | Worker 独立进程入口 |
+| `docker-compose.yml` | PostgreSQL 16 + Redis 7，端口 5433/6380（避开本机已占用的 5432/6379） |
+| `migrations/` | Alembic，`env.py` 从环境变量读 URL，首版迁移 10 张表 |
+| `tests/infra`、`tests/worker`、`tests/api/test_async_api.py` | 真 PostgreSQL + 真 Redis 集成测试，无 Mock 替代关键路径 |
+
+**关键设计取舍**：
+
+1. **Redis 只做唤醒，不做互斥**。任务认领靠 PostgreSQL 条件更新
+   `UPDATE tasks SET status='running' WHERE status='queued' RETURNING`，
+   用影响行数判断谁抢到。Redis 队列丢消息/重复投递都不影响正确性，
+   只会影响延迟。若把互斥放在 Redis（如 `SETNX`），一旦 Redis 重启
+   丢 key，两个 Worker 会同时执行同一任务。
+2. **状态存 TEXT 而非 PG ENUM**。新增状态不需要 `ALTER TYPE`，迁移成本
+   从「锁表改类型」降到零。
+3. **不定义 `relationship()`**，全部显式 join。async SQLAlchemy 里惰性加载
+   会抛 `MissingGreenlet`，与其到处写 `selectinload` 不如一开始就不用。
+4. **`EventRecorder` 协议保持同步**。21 处调用全在 runtime/orchestrator
+   的同步代码里，改成 async 会大改 Phase 1 已验证的核心循环。
+   `DbEventRecorder` 用「同步 record + 异步事务 flush」：`record()` 只追加
+   到内存缓冲，`flush()` 在单事务里批量落库——顺带满足了「补丁与事件
+   同事务」的要求。
+5. **`infra` 定义自己的 `TaskSnapshot` DTO**，不复用 `api.store.TaskRecord`。
+   分层契约禁止 `infra` 依赖 `api`，复用会把依赖方向搞反。
+
+**测试数据库隔离**（自查发现的隐患）：Phase 3 集成测试会 `TRUNCATE` 全部
+业务表，若与开发库共用，跑一次测试就清空开发数据。现在测试固定连
+`repopilot_test`，`tests/conftest.py` 做两件事：库名不以 `_test` 结尾直接
+报错；会话开始时对测试库执行 `alembic upgrade head`（跑在迁移产物上，
+而不是运行期 `create_all` 的影子结构）。
+
+**由集成测试/自查抓到的真实 bug**：
+
+| # | Bug | 后果 | 修法 |
+|---|---|---|---|
+| 1 | `BRPOP` 的 `timeout` 被 `int()` 截断（0.1 → 0） | Redis 里 `timeout=0` 是**无限阻塞**，Worker 永久挂起，队列再也消费不到任务 | 保留浮点超时 + 回归测试 |
+| 2 | `docker exec` 容器丢失时返回 exit 1 而非 125 | 只按 exit code 判断会把「容器没了」误判成「测试失败」回灌给模型 | 同时匹配 stderr 特征 |
+| 3 | pipeline 返回 CANCELLED 时 Worker 落到 else 分支 | 用户点取消看到「任务失败」，`failure_reason` 写 `pipeline_failed` | 走 `_cancel` 路径 + 回归测试 |
+| 4 | 取消只在每步开头检查 | 最坏要等一次完整的 LLM 请求（120s）或测试（300s） | 请求/执行期间轮询取消标志 |
+| 5 | `create_task` 把 `local_path` 塞进 `repo_url` 字段 | 读回时被 URL 校验过滤成 None，查询 422 | 存 `config_snapshot` |
+| 6 | 测试与开发共用数据库 | 测试 `TRUNCATE` 开发数据 | 独立 `repopilot_test` + 库名守卫 |
+| 7 | `tests/worker/conftest.py` 与 `tests/orchestrator/conftest.py` 同名模块冲突 | 后者 `from conftest import ...` 解析到错误文件，3 个编排测试莫名失败 | fixture 内联，删除该 conftest |
+
+**顺带解锁**：`infra` 层落地后，Phase 1 就声明但因缺层无法运行的
+`lint-imports` 契约**首次完整运行**，3 个契约 KEPT；新增 `worker` 层后仍 KEPT。
+
+**门禁**：967 passed / 5 skipped；ruff check + format + mypy strict 全绿；
+import-linter 3 契约 KEPT。
 
 ---
 

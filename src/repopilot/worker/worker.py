@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import threading
 from contextlib import suppress
 from pathlib import Path
@@ -38,6 +39,21 @@ logger = get_logger(__name__)
 # 把 Redis 取消标志桥接成线程事件的轮询间隔。
 # 1s 足够让「取消 30 秒内生效」有 30 倍余量，且每任务只有 1 QPS。
 _CANCEL_WATCH_INTERVAL_S = 1.0
+
+
+def _sweep_dirs(rows: list[dict[str, object]], workspace_root: str) -> None:
+    """删除 workspace_root 之下的目录；root 之外一律不删。"""
+    root = Path(workspace_root).resolve()
+    for row in rows:
+        path = Path(str(row.get("root_path", ""))).resolve()
+        if path != root and path.is_relative_to(root):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            logger.warning(
+                "stale_workspace_outside_root",
+                task_id=str(row.get("task_id")),
+                path=str(path),
+            )
 
 
 class WorkerConfig:
@@ -361,6 +377,28 @@ class Worker:
         await self._store.finish_run(run_id, status="cancelled")
         await self._queue.clear_cancel(task_id)
         clear_trace_id()
+
+    async def sweep_stale_workspaces(self) -> int:
+        """清理上次进程遗留的工作空间（服务重启后的僵尸目录）。
+
+        **只删 workspace_root 之下的目录**：``open_existing`` 打开的用户
+        本地仓库也可能登记过，但它不在 workspace_root 下，绝不能删
+        （Phase 1 的 ``owns_directory`` 红线）。
+
+        返回清理条数。删除失败不抛异常——清扫是尽力而为，记录后继续，
+        否则一个权限问题会卡住整个 Worker 启动。
+        """
+        rows = await self._store.list_live_workspaces()
+        # 目录解析与删除都是阻塞 IO，整段放线程里做——
+        # Worker 的事件循环还要继续消费队列，不能被清扫卡住。
+        await asyncio.to_thread(_sweep_dirs, rows, str(self._settings.workspace_root))
+        swept = 0
+        for row in rows:
+            await self._store.destroy_workspace(str(row.get("id")))
+            swept += 1
+        if swept:
+            logger.warning("stale_workspaces_swept", count=swept)
+        return swept
 
     # ---------------------------------------------------------------- 恢复
     async def recover_orphans(self) -> tuple[int, int]:

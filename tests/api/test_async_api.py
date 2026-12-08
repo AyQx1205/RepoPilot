@@ -18,7 +18,7 @@ from repopilot.infra.db.session import Database, make_session_factory
 from repopilot.infra.queue import TaskQueue, make_redis
 from repopilot.infra.store import PostgresTaskStore
 
-DB_URL = "postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot"
+DB_URL = "postgresql+asyncpg://repopilot:repopilot@localhost:5433/repopilot_test"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
