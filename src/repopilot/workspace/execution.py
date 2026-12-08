@@ -25,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,7 @@ from repopilot.exceptions import InfraError
 from repopilot.logging import get_logger
 
 __all__ = [
+    "POLL_INTERVAL_S",
     "CommandResult",
     "ExecutionBackend",
     "Executor",
@@ -45,6 +47,10 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
+
+# 执行期间轮询取消信号的间隔。取值权衡：太小空转耗 CPU，太大拉长取消延迟。
+# 0.5s 让「取消在 30 秒内生效」有 60 倍余量。
+POLL_INTERVAL_S = 0.5
 
 
 class ExecutionBackend(BaseModel):
@@ -93,10 +99,13 @@ class CommandResult:
     stderr: str
     duration_s: float
     timed_out: bool = False
+    # 被取消信号中断——与「超时」「测试失败」是三种不同语义，
+    # 混为一谈会让上层把「用户点了取消」误报成「代码有 bug」。
+    cancelled: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.exit_code == 0 and not self.timed_out
+        return self.exit_code == 0 and not self.timed_out and not self.cancelled
 
 
 @runtime_checkable
@@ -109,8 +118,19 @@ class Executor(Protocol):
     3. 只访问传入的 cwd，不越界读写宿主机其他位置。
     """
 
-    def run(self, argv: list[str], *, cwd: Path, timeout_s: float) -> CommandResult:
-        """同步执行命令（调用方用 asyncio.to_thread 包装）。"""
+    def run(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        timeout_s: float,
+        cancel_event: threading.Event | None = None,
+    ) -> CommandResult:
+        """同步执行命令（调用方用 asyncio.to_thread 包装）。
+
+        ``cancel_event`` 被置位时应尽快终止子进程并返回
+        ``cancelled=True``——不允许为了等命令跑完而无视取消。
+        """
         ...
 
     def prepare_argv(self, argv: list[str]) -> list[str]:
@@ -143,7 +163,14 @@ class LocalExecutor:
         """宿主机用 ``sys.executable``（当前虚拟环境的解释器）。"""
         return [sys.executable if arg == "python" else arg for arg in argv]
 
-    def run(self, argv: list[str], *, cwd: Path, timeout_s: float) -> CommandResult:
+    def run(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        timeout_s: float,
+        cancel_event: threading.Event | None = None,
+    ) -> CommandResult:
         if not argv:
             raise InfraError("空 argv", code="empty_argv", retryable=False)
         if timeout_s <= 0:
@@ -171,29 +198,54 @@ class LocalExecutor:
                 env=build_safe_env(cwd),
                 start_new_session=True,
             )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-            return CommandResult(
-                exit_code=proc.returncode,
-                stdout=decode_output(stdout),
-                stderr=decode_output(stderr),
-                duration_s=time.monotonic() - start,
-            )
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc, is_windows)
-            # 二次 communicate：回收管道，避免僵尸进程
+        # 分批 communicate：既保留超时终止，也能在命令跑动期间响应取消。
+        # 文档保证「捕获 TimeoutExpired 后重试 communicate 不丢输出」。
+        deadline = start + timeout_s
+        cancelled = False
+        timed_out = False
+        while True:
             try:
-                stdout, stderr = proc.communicate(timeout=5.0)
+                stdout, stderr = proc.communicate(timeout=POLL_INTERVAL_S)
+                break
             except subprocess.TimeoutExpired:
-                stdout, stderr = b"", b""
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    continue
+                _kill_process_tree(proc, is_windows)
+                try:
+                    stdout, stderr = proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = b"", b""
+                break
+
+        duration = time.monotonic() - start
+        if cancelled:
+            logger.warning("local_executor_cancelled", argv=argv[:3])
+            return CommandResult(
+                exit_code=-1,
+                stdout=decode_output(stdout),
+                stderr=decode_output(stderr) + "\n[已取消：进程组被终止]",
+                duration_s=duration,
+                cancelled=True,
+            )
+        if timed_out:
             logger.warning("local_executor_timeout", argv=argv[:3], timeout_s=timeout_s)
             return CommandResult(
                 exit_code=-1,
                 stdout=decode_output(stdout),
                 stderr=decode_output(stderr) + f"\n[执行超时：{timeout_s}s，已杀进程组]",
-                duration_s=time.monotonic() - start,
+                duration_s=duration,
                 timed_out=True,
             )
+        return CommandResult(
+            exit_code=proc.returncode,
+            stdout=decode_output(stdout),
+            stderr=decode_output(stderr),
+            duration_s=duration,
+        )
 
 
 def _kill_process_tree(proc: subprocess.Popen[bytes], is_windows: bool) -> None:

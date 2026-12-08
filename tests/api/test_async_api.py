@@ -170,3 +170,67 @@ class TestAsyncCreation:
             import asyncio
 
             asyncio.run(q.close())
+
+
+class TestHumanReview:
+    @pytest.mark.asyncio
+    async def test_approve_moves_reviewing_to_completed(
+        self, async_client: Any, repo_path: Any, adb: Any
+    ) -> None:
+        payload = create_payload(repo_path, issue="fix the calculation bug")
+        created = await async_client.post("/api/v1/tasks", json=payload)
+        task_id = created.json()["task_id"]
+
+        store = PostgresTaskStore(adb)
+        await store.transition(task_id, expected=TaskStatus.PENDING, new=TaskStatus.QUEUED)
+        await store.claim(task_id)
+        await store.transition(task_id, expected=TaskStatus.RUNNING, new=TaskStatus.REVIEWING)
+
+        response = await async_client.post(f"/api/v1/tasks/{task_id}/approve")
+        assert response.status_code == 200
+        assert response.json()["status"] == "completed"
+        snapshot = await store.get(task_id)
+        assert snapshot is not None
+        assert snapshot.status == TaskStatus.COMPLETED
+        assert snapshot.finished_at is not None
+
+    @pytest.mark.asyncio
+    async def test_approve_rejects_non_reviewing_status(
+        self, async_client: Any, repo_path: Any
+    ) -> None:
+        payload = create_payload(repo_path, issue="fix the calculation bug")
+        created = await async_client.post("/api/v1/tasks", json=payload)
+        task_id = created.json()["task_id"]
+        response = await async_client.post(f"/api/v1/tasks/{task_id}/approve")
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_reject_requeues_for_new_attempt(
+        self, async_client: Any, repo_path: Any, adb: Any
+    ) -> None:
+        payload = create_payload(repo_path, issue="fix the calculation bug")
+        created = await async_client.post("/api/v1/tasks", json=payload)
+        task_id = created.json()["task_id"]
+        store = PostgresTaskStore(adb)
+        await store.transition(task_id, expected=TaskStatus.PENDING, new=TaskStatus.QUEUED)
+        await store.claim(task_id)
+        await store.transition(task_id, expected=TaskStatus.RUNNING, new=TaskStatus.REVIEWING)
+
+        response = await async_client.post(f"/api/v1/tasks/{task_id}/reject")
+        assert response.status_code == 200
+        assert response.json()["status"] == "queued"
+        snapshot = await store.get(task_id)
+        assert snapshot is not None
+        assert snapshot.status == TaskStatus.QUEUED
+
+    @pytest.mark.asyncio
+    async def test_query_latency_under_100ms(self, async_client: Any, repo_path: Any) -> None:
+        payload = create_payload(repo_path, issue="fix the calculation bug")
+        created = await async_client.post("/api/v1/tasks", json=payload)
+        task_id = created.json()["task_id"]
+
+        start = time.monotonic()
+        response = await async_client.get(f"/api/v1/tasks/{task_id}")
+        elapsed_ms = (time.monotonic() - start) * 1000
+        assert response.status_code == 200
+        assert elapsed_ms < 100, f"查询耗时 {elapsed_ms:.0f}ms，超过 100ms"

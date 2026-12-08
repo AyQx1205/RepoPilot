@@ -92,11 +92,55 @@ def get_task_or_404(task_id: str, store: TaskStore) -> TaskRecord:
     return record
 
 
-def get_task_dep(
+def _snapshot_to_record(snapshot: Any) -> TaskRecord:
+    """持久化快照 → API 层 TaskRecord（在 api 边界做转换，infra 不依赖 api）。"""
+    from repopilot.api.schemas import CreateTaskRequest
+
+    return TaskRecord(
+        task_id=snapshot.task_id,
+        request=CreateTaskRequest(
+            repo_url=snapshot.repo_url,
+            local_path=snapshot.local_path,
+            issue=snapshot.issue,
+            max_iterations=snapshot.max_iterations,
+            budget_cny=snapshot.budget_cny,
+            model=snapshot.config_snapshot.get("model"),
+        ),
+        status=snapshot.status,
+        created_at=snapshot.created_at,
+        updated_at=snapshot.updated_at,
+        trace_id=snapshot.trace_id,
+    )
+
+
+async def get_task_dep(
     task_id: str,
+    request: Request,
     store: Annotated[TaskStore, Depends(get_store)],
 ) -> TaskRecord:
-    """路径参数 + 存储 → 任务记录（不存在 404）。"""
+    """路径参数 + 存储 → 任务记录（不存在 404）。
+
+    队列模式的任务只写 PostgreSQL，不在内存 store 里——必须从 DB 读，
+    否则所有查询接口都返回 404。
+    """
+    if getattr(request.app.state, "queue", None) is not None:
+        from repopilot.infra.store import PostgresTaskStore
+
+        db = getattr(request.app.state, "db", None)
+        if db is None:
+            raise RuntimeError("队列模式必须注入 db")
+        snapshot = await PostgresTaskStore(db).get(task_id)
+        if snapshot is None:
+            from fastapi import HTTPException
+
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error_code": "task_not_found",
+                    "message": f"任务不存在：{task_id}",
+                },
+            )
+        return _snapshot_to_record(snapshot)
     return get_task_or_404(task_id, store)
 
 

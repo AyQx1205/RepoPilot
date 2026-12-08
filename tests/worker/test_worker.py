@@ -118,14 +118,19 @@ def make_snapshot(**overrides: object) -> TaskSnapshot:
 class _FakePipeline:
     """替代 TaskPipeline：可配置成功/失败/取消，不调 LLM。"""
 
-    def __init__(self, *, outcome: str = "success", **kwargs: Any) -> None:
+    def __init__(self, *, outcome: str = "success", delay_s: float = 0.0, **kwargs: Any) -> None:
         self.outcome = outcome
+        self.delay_s = delay_s
         self.kwargs = kwargs
         self.run_calls = 0
+        self.tool_extra: dict[str, Any] = {}
 
     async def run(self, **kwargs: Any) -> TaskResult:
         self.run_calls += 1
         self.cancel_check = kwargs.get("cancel_check")
+        self.tool_extra = kwargs.get("tool_extra") or {}
+        if self.delay_s > 0:
+            await asyncio.sleep(self.delay_s)
         # 真 pipeline 会在开头记 task.created；假实现也要记，
         # 否则测不到 Worker 的 flush 链路。
         from repopilot.domain.types import EventType
@@ -157,12 +162,12 @@ class _FakeWorkspace:
 
 
 def patch_pipeline(
-    monkeypatch: pytest.MonkeyPatch, outcome: str = "success"
+    monkeypatch: pytest.MonkeyPatch, outcome: str = "success", delay_s: float = 0.0
 ) -> list[_FakePipeline]:
     created: list[_FakePipeline] = []
 
     def factory(**kwargs: Any) -> _FakePipeline:
-        pipeline = _FakePipeline(outcome=outcome, **kwargs)
+        pipeline = _FakePipeline(outcome=outcome, delay_s=delay_s, **kwargs)
         created.append(pipeline)
         return pipeline
 
@@ -360,3 +365,76 @@ class TestWorkerRecovery:
 
         assert await worker.recover_orphans() == (0, 1)
         assert await worker.recover_orphans() == (0, 0)
+
+
+class TestPipelineCancelled:
+    async def test_pipeline_cancel_marks_cancelled_not_failed(
+        self, wdb: Any, wqueue: Any, wsettings: Any, fake_llm: Any, monkeypatch: Any
+    ) -> None:
+        """执行中被取消 → 任务状态 cancelled，不是 failed。
+
+        回归：之前 CANCELLED 落到 else 分支走 _fail，用户看到「任务失败」。
+        """
+        patch_pipeline(monkeypatch, outcome="cancel")
+        store = PostgresTaskStore(wdb)
+        snapshot = make_snapshot()
+        await store.create(snapshot)
+        worker = make_worker(wdb, wqueue, wsettings, fake_llm)
+
+        await worker.process_task(snapshot.task_id)
+
+        loaded = await store.get(snapshot.task_id)
+        assert loaded is not None
+        assert loaded.status is TaskStatus.CANCELLED
+        assert loaded.failure_reason is None
+
+
+class TestCancelBridge:
+    async def test_redis_cancel_becomes_thread_event(
+        self, wdb: Any, wqueue: Any, wsettings: Any, fake_llm: Any, monkeypatch: Any
+    ) -> None:
+        """Redis 取消标志必须变成线程事件，阻塞中的执行器才看得见。
+
+        这是「取消 30 秒内生效」的关键一环：asyncio 的取消信号传不到
+        subprocess / docker exec 所在的工作线程。
+        """
+        import asyncio
+        import threading
+
+        pipelines = patch_pipeline(monkeypatch, delay_s=2.5)
+        store = PostgresTaskStore(wdb)
+        snapshot = make_snapshot()
+        await store.create(snapshot)
+        worker = make_worker(wdb, wqueue, wsettings, fake_llm)
+
+        async def cancel_later() -> None:
+            await asyncio.sleep(0.3)
+            await wqueue.request_cancel(snapshot.task_id)
+
+        canceller = asyncio.create_task(cancel_later())
+        try:
+            await worker.process_task(snapshot.task_id)
+        finally:
+            await canceller
+
+        assert len(pipelines) == 1
+        event = pipelines[0].tool_extra.get("cancel_event")
+        assert isinstance(event, threading.Event)
+        assert event.is_set(), "Redis 取消标志没有桥接成线程事件"
+
+
+class TestWorkspaceLifecycle:
+    async def test_workspace_registered_and_destroyed(
+        self, wdb: Any, wqueue: Any, wsettings: Any, fake_llm: Any, monkeypatch: Any
+    ) -> None:
+        """工作空间必须落库——否则服务重启后无法扫描僵尸目录。"""
+        patch_pipeline(monkeypatch)
+        store = PostgresTaskStore(wdb)
+        snapshot = make_snapshot()
+        await store.create(snapshot)
+
+        worker = make_worker(wdb, wqueue, wsettings, fake_llm)
+        await worker.process_task(snapshot.task_id)
+
+        live = await store.list_live_workspaces()
+        assert all(row["task_id"] != uuid.UUID(snapshot.task_id) for row in live)

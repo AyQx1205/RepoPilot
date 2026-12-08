@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ from pathlib import Path
 from repopilot.exceptions import InfraError
 from repopilot.logging import get_logger
 from repopilot.workspace.execution import (
+    POLL_INTERVAL_S,
     CommandResult,
     ExecutionBackend,
     build_safe_env,
@@ -275,7 +277,14 @@ class DockerExecutor:
         """容器内用 PATH 里的 ``python``，不能塞宿主机绝对路径。"""
         return list(argv)
 
-    def run(self, argv: list[str], *, cwd: Path, timeout_s: float) -> CommandResult:
+    def run(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        timeout_s: float,
+        cancel_event: threading.Event | None = None,
+    ) -> CommandResult:
         if not argv:
             raise InfraError("空 argv", code="empty_argv", retryable=False)
 
@@ -293,14 +302,45 @@ class DockerExecutor:
 
         start = time.monotonic()
         cmd = [_docker_bin(), *docker_args]
-        try:
-            proc = subprocess.run(  # noqa: S603 - argv 列表，无 shell
-                cmd,
-                capture_output=True,
-                check=False,
-                timeout=timeout_s,
+        # 用 Popen + 轮询而非 subprocess.run：取消要能中断正在跑的 docker exec。
+        # 杀掉 docker CLI 进程即断开 exec 流；容器内进程随容器清理一并终止。
+        proc = subprocess.Popen(  # noqa: S603 - argv 列表，无 shell
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        deadline = start + timeout_s
+        cancelled = False
+        timed_out = False
+        while True:
+            try:
+                out, err = proc.communicate(timeout=POLL_INTERVAL_S)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    continue
+                proc.kill()
+                try:
+                    out, err = proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    out, err = b"", b""
+                break
+
+        duration = time.monotonic() - start
+        if cancelled:
+            logger.warning("docker_exec_cancelled", container_id=self._handle.container_id)
+            return CommandResult(
+                exit_code=-1,
+                stdout=(out or b"").decode("utf-8", errors="replace"),
+                stderr="[已取消：docker exec 被中断]",
+                duration_s=duration,
+                cancelled=True,
             )
-        except subprocess.TimeoutExpired:
+        if timed_out:
             logger.warning(
                 "docker_exec_timeout",
                 container_id=self._handle.container_id,
@@ -308,20 +348,22 @@ class DockerExecutor:
             )
             return CommandResult(
                 exit_code=-1,
-                stdout="",
+                stdout=(out or b"").decode("utf-8", errors="replace"),
                 stderr=f"[容器内执行超时：{timeout_s}s；请清理容器]",
-                duration_s=time.monotonic() - start,
+                duration_s=duration,
                 timed_out=True,
             )
 
-        stderr = proc.stderr.decode("utf-8", errors="replace")
+        returncode = proc.returncode
+        stdout_bytes = out or b""
+        stderr = (err or b"").decode("utf-8", errors="replace")
         # docker exec 自身的错误不是测试失败，是基础设施失败。
         # **不能只看 exit code**：本机实测容器被删时 docker 返回 1（非 125），
         # 必须同时检查 stderr 特征，否则会被误当成「测试失败」回灌给模型，
         # 让模型以为是自己代码有问题。
         stderr_lower = stderr.lower()
         cli_error = (
-            proc.returncode == 125
+            returncode == 125
             or "no such container" in stderr_lower
             or "is not running" in stderr_lower
             or "error response from daemon" in stderr_lower
@@ -335,8 +377,8 @@ class DockerExecutor:
             )
 
         return CommandResult(
-            exit_code=proc.returncode,
-            stdout=proc.stdout.decode("utf-8", errors="replace"),
+            exit_code=returncode,
+            stdout=stdout_bytes.decode("utf-8", errors="replace"),
             stderr=stderr,
             duration_s=time.monotonic() - start,
         )

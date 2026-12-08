@@ -20,14 +20,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
 from repopilot.domain.types import EventType, Phase, StopReason
 from repopilot.exceptions import BudgetExceededError, ModelError
-from repopilot.llm.base import LLMClient, LLMRequest, Message
+from repopilot.llm.base import LLMClient, LLMRequest, LLMResponse, Message
 from repopilot.logging import get_logger
 from repopilot.runtime.budget import Budget, PhaseLimits, StepCounter
 from repopilot.runtime.events import EventRecorder
@@ -74,6 +76,10 @@ class AgentLoopConfig:
     context_trimmer: ContextTrimmer | None = None
     # 协作式取消回调；None 表示不检查（单元测试与离线评测）。
     cancel_check: CancelCheck | None = None
+    # 模型请求进行中轮询取消的间隔（秒）。LLM 读超时默认 120s，只在每步
+    # 开头检查会让取消延迟最长 120s，违反「30 秒内生效」；这里改为请求
+    # 期间也轮询，取消延迟 ≈ 本值。
+    cancel_poll_s: float = 1.0
 
 
 @dataclass
@@ -240,7 +246,7 @@ class AgentLoop:
             )
 
             try:
-                response = await self._llm.complete(request)
+                response = await self._complete_cancellable(request)
             except ModelError as exc:
                 # 模型错误：记录并停止（重试已在 LLMClient 内部完成）
                 self._recorder.record(
@@ -250,6 +256,12 @@ class AgentLoop:
                 )
                 stop_reason = StopReason.ERROR
                 stop_explanation = f"模型调用失败：{exc.message}"
+                break
+
+            if response is None:
+                # 请求进行中被取消：不记账、不推进，直接收尾。
+                stop_reason = StopReason.CANCELLED
+                stop_explanation = "用户取消：进行中的模型请求已被中止"
                 break
 
             self._budget.charge(response.cost)
@@ -328,14 +340,22 @@ class AgentLoop:
                     messages,
                 )
                 tool_records.append(record)
+                if record.error_code == "cancelled":
+                    # 工具在执行中被取消：立刻收尾，不要再发模型请求。
+                    step_stop = StopReason.CANCELLED
+                    break
                 if intervention is not None:
                     step_stop = intervention
                     break
 
             if step_stop is not None:
                 stop_reason = step_stop
-                stop_explanation = self._action_guard.intervention_hint(
-                    tool_records[-1].tool_name, tool_records[-1].arguments
+                stop_explanation = (
+                    "用户取消：进行中的工具执行已被终止"
+                    if step_stop is StopReason.CANCELLED
+                    else self._action_guard.intervention_hint(
+                        tool_records[-1].tool_name, tool_records[-1].arguments
+                    )
                 )
                 break
         else:
@@ -381,6 +401,45 @@ class AgentLoop:
             incomplete_note=incomplete,
             budget_snapshot=self._budget.snapshot(),
         )
+
+    # ------------------------------------------------------------ 可取消模型调用
+    async def _complete_cancellable(self, request: LLMRequest) -> LLMResponse | None:
+        """发起模型请求，并在请求进行中响应取消信号。
+
+        返回 ``None`` 表示「请求被取消」——调用方据此以 CANCELLED 收尾。
+
+        **为什么不能只靠每步检查**：LLM 读超时默认 120s。若用户在一次长
+        请求中途点取消，只检查步首意味着要等这次请求跑完才生效，最坏 120s，
+        违反「取消 30 秒内生效」。这里把请求放进独立 task，用 ``asyncio.wait``
+        以 ``cancel_poll_s`` 为粒度轮询取消标志，命中即取消 task（OpenAI SDK
+        的异步调用随之关闭连接）。
+
+        取消回调抛异常时只记录并继续等待——Redis 抖动不该让任务失败。
+        """
+        checker = self._config.cancel_check
+        if checker is None:
+            return await self._llm.complete(request)
+
+        task: asyncio.Task[LLMResponse] = asyncio.create_task(self._llm.complete(request))
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=self._config.cancel_poll_s)
+                if task in done:
+                    return task.result()
+                try:
+                    if await checker():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+                        return None
+                except Exception as exc:
+                    logger.warning("cancel_check_failed", error=str(exc)[:200], phase=request.phase)
+        finally:
+            # 外层被取消时（如 API 进程关闭）别把请求任务留在后台。
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
 
     # ------------------------------------------------------------ 工具执行
     async def _execute_tool_call(

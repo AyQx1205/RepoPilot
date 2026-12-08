@@ -172,3 +172,55 @@ class TestPrepareArgv:
         )
         ex = DockerExecutor(handle)
         assert ex.prepare_argv(["python", "-m", "pytest"]) == ["python", "-m", "pytest"]
+
+
+class TestExecutorCancellation:
+    """执行中的命令必须能被取消信号终止。"""
+
+    def test_long_command_is_killed_on_cancel(self, tmp_path: Path) -> None:
+        import threading
+        import time as _time
+
+        event = threading.Event()
+        threading.Timer(0.5, event.set).start()
+
+        executor = LocalExecutor()
+        start = _time.monotonic()
+        result = executor.run(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            timeout_s=60,
+            cancel_event=event,
+        )
+        elapsed = _time.monotonic() - start
+
+        assert result.cancelled is True
+        assert result.timed_out is False
+        assert result.ok is False
+        assert elapsed < 5.0, f"取消耗时 {elapsed:.1f}s"
+
+    def test_cancelled_is_distinct_from_passed(self, tmp_path: Path) -> None:
+        """三段语义必须可分：成功 / 超时 / 取消。"""
+        import threading
+
+        executor = LocalExecutor()
+        normal = executor.run([sys.executable, "-c", "print(1)"], cwd=tmp_path, timeout_s=30)
+        assert normal.ok and not normal.cancelled and not normal.timed_out
+
+        timed = executor.run(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            cwd=tmp_path,
+            timeout_s=0.5,
+        )
+        assert timed.timed_out and not timed.cancelled and not timed.ok
+
+        # 预先置位的信号要能终止正在跑的命令（命令必须真在跑，否则它自己先退出）
+        event = threading.Event()
+        event.set()
+        cancelled = executor.run(
+            [sys.executable, "-c", "import time; time.sleep(3)"],
+            cwd=tmp_path,
+            timeout_s=30,
+            cancel_event=event,
+        )
+        assert cancelled.cancelled and not cancelled.timed_out and not cancelled.ok

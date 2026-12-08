@@ -91,7 +91,7 @@ class PostgresTaskStore:
             session.add(
                 TaskModel(
                     id=UUID(str(snapshot.task_id)),
-                    repo_url=snapshot.repo_url or snapshot.local_path or "",
+                    repo_url=snapshot.repo_url or "",
                     problem_statement=snapshot.issue,
                     status=snapshot.status.value,
                     config_snapshot=snapshot.config_snapshot,
@@ -229,6 +229,79 @@ class PostgresTaskStore:
             )
             await session.commit()
 
+    # ---------------------------------------------------------------- workspace
+    async def register_workspace(
+        self,
+        task_id: str,
+        *,
+        root_path: str,
+        workspace_type: str,
+        container_id: str | None = None,
+        image: str | None = None,
+        resource_limits: dict[str, object] | None = None,
+        network_mode: str = "none",
+    ) -> str:
+        """登记工作空间——服务重启后据此扫描并清理僵尸目录/容器。"""
+        from uuid import uuid4
+
+        from repopilot.infra.db.models import WorkspaceModel
+
+        ws_id = uuid4()
+        async with self._db.session() as session:
+            session.add(
+                WorkspaceModel(
+                    id=ws_id,
+                    task_id=UUID(str(task_id)),
+                    type=workspace_type,
+                    root_path=root_path,
+                    container_id=container_id,
+                    image=image,
+                    status="ready",
+                    resource_limits=resource_limits or {},
+                    network_mode=network_mode,
+                    created_at=utc_now(),
+                )
+            )
+            await session.commit()
+        return str(ws_id)
+
+    async def destroy_workspace(self, workspace_id: str) -> None:
+        """幂等标记工作空间已销毁。"""
+        from repopilot.infra.db.models import WorkspaceModel
+
+        async with self._db.session() as session:
+            await session.execute(
+                update(WorkspaceModel)
+                .where(
+                    WorkspaceModel.id == UUID(str(workspace_id)),
+                    WorkspaceModel.status != "destroyed",
+                )
+                .values(
+                    status="destroyed",
+                    destroyed_at=utc_now(),
+                )
+            )
+            await session.commit()
+
+    async def list_live_workspaces(self) -> builtins.list[dict[str, object]]:
+        """扫描尚未销毁的工作空间（服务启动清理用）。"""
+        from repopilot.infra.db.models import WorkspaceModel
+
+        async with self._db.session() as session:
+            result = await session.execute(
+                select(WorkspaceModel).where(WorkspaceModel.status != "destroyed")
+            )
+            return [
+                {
+                    "id": row.id,
+                    "task_id": row.task_id,
+                    "root_path": row.root_path,
+                    "container_id": row.container_id,
+                    "status": row.status,
+                }
+                for row in result.scalars().all()
+            ]
+
     async def next_attempt(self, task_id: str) -> int:
         """查询下次 attempt 序号（当前最大 + 1）。"""
         async with self._db.session() as session:
@@ -265,7 +338,7 @@ def _to_snapshot(model: TaskModel) -> TaskSnapshot:
     local_path = snapshot.get("local_path")
     return TaskSnapshot(
         task_id=model.id.hex,
-        repo_url=repo_url if repo_url and repo_url.startswith(("http://", "https://")) else None,
+        repo_url=repo_url,
         local_path=str(local_path) if local_path else None,
         issue=model.problem_statement,
         status=TaskStatus(model.status),

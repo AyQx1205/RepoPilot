@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import sys
+import threading
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 from pydantic import BaseModel, Field
 
@@ -123,6 +125,19 @@ class RunTestsOutput(BaseModel):
     timed_out: bool = False
 
 
+def _accepts_cancel_event(executor: Executor) -> bool:
+    """判断执行器是否接受 ``cancel_event`` 关键字。
+
+    工具层允许注入「只实现 run」的鸭子类型执行器（测试替身、自定义后端）。
+    直接传新关键字会让它们 TypeError，这里做一次签名检查保持兼容。
+    """
+    try:
+        params = inspect.signature(executor.run).parameters
+    except (TypeError, ValueError):
+        return False
+    return "cancel_event" in params
+
+
 class RunTestsTool(Tool[RunTestsInput, RunTestsOutput]):
     """运行测试。
 
@@ -220,13 +235,17 @@ class RunTestsTool(Tool[RunTestsInput, RunTestsOutput]):
             paths=validated.paths,
             executor=type(executor).__name__,
         )
+        # 取消信号：Worker 注入 threading.Event，由执行器在跑命令期间轮询。
+        # 这解决了「取消只在每步开头检查」的缺口——单次 run_tests 默认
+        # 超时 300s，不轮询的话用户点取消后最坏要等 5 分钟。
+        cancel_event = ctx.extra.get("cancel_event")
+        if not isinstance(cancel_event, threading.Event):
+            cancel_event = None
+        run_kwargs: dict[str, Any] = {"cwd": root, "timeout_s": timeout_s}
+        if cancel_event is not None and _accepts_cancel_event(executor):
+            run_kwargs["cancel_event"] = cancel_event
         try:
-            result = await asyncio.to_thread(
-                executor.run,
-                argv,
-                cwd=root,
-                timeout_s=timeout_s,
-            )
+            result = await asyncio.to_thread(executor.run, argv, **run_kwargs)
         except InfraError:
             raise
         except FileNotFoundError as exc:
@@ -243,6 +262,16 @@ class RunTestsTool(Tool[RunTestsInput, RunTestsOutput]):
                 code="test_exec_failed",
                 details={"error": str(exc)[:300]},
             ) from exc
+
+        if result.cancelled:
+            # 与「测试失败」严格区分：否则模型会把「用户取消」当成自己代码
+            # 有 bug，继续改错方向。
+            logger.warning("run_tests_cancelled", template=validated.template)
+            raise InfraError(
+                "任务已取消，正在执行的测试已被终止",
+                code="cancelled",
+                retryable=False,
+            )
 
         stdout = result.stdout
         stderr = result.stderr

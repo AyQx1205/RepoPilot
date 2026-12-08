@@ -186,6 +186,8 @@ async def create_task(
                 "model": payload.model,
                 "trace_id": trace_id,
                 "prompt_version": "v1.0.0",
+                # local_path 存在快照里：repo_url 字段只放公开仓库 HTTPS URL。
+                "local_path": payload.local_path,
             },
             budget_cny=limit,
             max_iterations=payload.max_iterations,
@@ -242,11 +244,23 @@ async def create_task(
 @router.get("", response_model=list[TaskResponse], summary="列出任务")
 async def list_tasks(
     response: Response,
+    request: Request,
     store: Annotated[TaskStore, Depends(get_store)],
     trace_id: Annotated[str, Depends(get_trace_id)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[TaskResponse]:
-    """列出全部任务（按创建时间倒序）。"""
+    """列出任务（按创建时间倒序，支持分页）。"""
     response.headers[TRACE_HEADER] = trace_id
+    if getattr(request.app.state, "queue", None) is not None:
+        from repopilot.api.deps import _snapshot_to_record
+        from repopilot.infra.store import PostgresTaskStore
+
+        db = getattr(request.app.state, "db", None)
+        if db is None:
+            raise RuntimeError("队列模式必须注入 db")
+        snapshots = await PostgresTaskStore(db).list(limit=limit, offset=offset)
+        return [_to_response(_snapshot_to_record(s)) for s in snapshots]
     return [_to_response(record) for record in store.list()]
 
 
@@ -358,6 +372,74 @@ async def cancel_task(
     await queue.request_cancel(task_id)
     logger.warning("cancel_requested_via_api", task_id=task_id, trace_id=trace_id)
     return {"task_id": task_id, "status": "cancel_requested"}
+
+
+@router.post("/{task_id}/approve", summary="人工批准修复结果")
+async def approve_task(
+    response: Response,
+    task_id: str,
+    request: Request,
+    trace_id: Annotated[str, Depends(get_trace_id)],
+) -> dict[str, str]:
+    """``reviewing → completed``。高风险操作必须人工确认，这是状态机唯一出口。"""
+    response.headers[TRACE_HEADER] = trace_id
+    from fastapi import HTTPException
+
+    from repopilot.infra.store import PostgresTaskStore
+
+    db = getattr(request.app.state, "db", None)
+    if db is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error_code": "review_requires_db", "message": "审核需要队列模式"},
+        )
+    store = PostgresTaskStore(db)
+    if not await store.transition(task_id, expected=TaskStatus.REVIEWING, new=TaskStatus.COMPLETED):
+        current = await store.get(task_id)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": "invalid_status_for_approve",
+                "message": f"当前状态 {current.status.value if current else 'unknown'}，只有 reviewing 可批准",
+            },
+        )
+    logger.info("task_approved", task_id=task_id, trace_id=trace_id)
+    return {"task_id": task_id, "status": "completed"}
+
+
+@router.post("/{task_id}/reject", summary="人工驳回并要求重跑")
+async def reject_task(
+    response: Response,
+    task_id: str,
+    request: Request,
+    trace_id: Annotated[str, Depends(get_trace_id)],
+) -> dict[str, str]:
+    """``reviewing → queued``，产生新的 attempt 而非复用旧结果。"""
+    response.headers[TRACE_HEADER] = trace_id
+    from fastapi import HTTPException
+
+    from repopilot.infra.store import PostgresTaskStore
+
+    db = getattr(request.app.state, "db", None)
+    queue = getattr(request.app.state, "queue", None)
+    if db is None or queue is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error_code": "review_requires_db", "message": "审核需要队列模式"},
+        )
+    store = PostgresTaskStore(db)
+    if not await store.transition(task_id, expected=TaskStatus.REVIEWING, new=TaskStatus.QUEUED):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": "invalid_status_for_reject",
+                "message": "只有 reviewing 状态可驳回",
+            },
+        )
+    await queue.clear_dedup(task_id)
+    await queue.enqueue(task_id)
+    logger.warning("task_rejected", task_id=task_id, trace_id=trace_id)
+    return {"task_id": task_id, "status": "queued"}
 
 
 # ------------------------------------------------------------------ 后台执行

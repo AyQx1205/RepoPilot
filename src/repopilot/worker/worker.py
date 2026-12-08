@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,10 @@ from repopilot.worker.retry import decide_retry
 __all__ = ["Worker", "WorkerConfig"]
 
 logger = get_logger(__name__)
+
+# 把 Redis 取消标志桥接成线程事件的轮询间隔。
+# 1s 足够让「取消 30 秒内生效」有 30 倍余量，且每任务只有 1 QPS。
+_CANCEL_WATCH_INTERVAL_S = 1.0
 
 
 class WorkerConfig:
@@ -122,6 +128,21 @@ class Worker:
         await self._store.set_trace_id(task_id, trace_id)
 
         flag = CancelFlag(self._queue, task_id)
+        # 阻塞中的执行器（subprocess/docker exec）看不到 asyncio，需要线程事件。
+        cancel_event = threading.Event()
+
+        async def watch_cancel() -> None:
+            """轮询 Redis 取消标志并置位线程事件（跨 await 边界）。"""
+            while not cancel_event.is_set():
+                try:
+                    if await flag.is_set():
+                        cancel_event.set()
+                        return
+                except Exception as exc:
+                    logger.warning("cancel_watch_failed", task_id=task_id, error=str(exc)[:200])
+                await asyncio.sleep(_CANCEL_WATCH_INTERVAL_S)
+
+        cancel_watcher = asyncio.create_task(watch_cancel())
         run_id = await self._store.create_run(task_id, await self._store.next_attempt(task_id))
         recorder = DbEventRecorder(
             task_id=task_id,
@@ -134,6 +155,7 @@ class Worker:
         llm: Any | None = None
         container_manager: Any | None = None
         container_handle: Any | None = None
+        workspace_id: str | None = None
         error: BaseException | None = None
         result: Any | None = None
 
@@ -145,6 +167,16 @@ class Worker:
             workspace = self._build_workspace(snapshot)
             tool_extra, container_manager, container_handle = await self._build_execution(
                 task_id, workspace, recorder
+            )
+            tool_extra["cancel_event"] = cancel_event
+
+            workspace_id = await self._store.register_workspace(
+                task_id,
+                root_path=str(workspace.root),
+                workspace_type=self._settings.execution_backend,
+                container_id=(container_handle.container_id if container_handle else None),
+                image=(self._settings.executor_image if container_handle else None),
+                network_mode="none" if container_handle else "host",
             )
 
             llm = self._llm_factory()
@@ -174,7 +206,11 @@ class Worker:
             )
             await recorder.flush()
 
-            if result.status in (TaskStatus.COMPLETED,):
+            if result.status is TaskStatus.CANCELLED:
+                # 用户取消不是失败：走取消路径（不写 failure_reason、不清预算）。
+                # 之前这里落到 else 分支标成 FAILED，用户会看到「任务失败」。
+                await self._cancel(task_id, run_id, recorder)
+            elif result.status is TaskStatus.COMPLETED:
                 await self._store.transition(
                     task_id,
                     expected=TaskStatus.RUNNING,
@@ -194,6 +230,9 @@ class Worker:
             error = exc
             await self._fail(task_id, run_id, recorder, exc)
         finally:
+            cancel_watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancel_watcher
             await recorder.flush()
             if llm is not None:
                 try:
@@ -206,6 +245,11 @@ class Worker:
                     await asyncio.to_thread(container_manager.remove, container_handle)
                 except Exception:
                     logger.warning("worker_container_cleanup_failed", task_id=task_id)
+            if workspace_id is not None:
+                try:
+                    await self._store.destroy_workspace(workspace_id)
+                except Exception:
+                    logger.warning("workspace_mark_failed", task_id=task_id)
             if workspace is not None:
                 try:
                     workspace.cleanup()

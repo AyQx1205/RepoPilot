@@ -1336,3 +1336,67 @@ class TestCooperativeCancellation:
         )
         assert result.stop_reason == StopReason.COMPLETED
         assert len(llm.requests) == 1
+
+
+class TestCancellationDuringInFlightWork:
+    """取消必须能中断「正在进行中」的调用，而不只是下一轮开始前。
+
+    LLM 读超时 120s、run_tests 默认超时 300s——只检查步首的话，用户点
+    取消后最坏要等 5 分钟，验收要求 30 秒内生效。
+    """
+
+    @pytest.mark.asyncio
+    async def test_cancel_aborts_inflight_llm_request(
+        self, ws: LocalWorkspace, registry: ToolRegistry, recorder: InMemoryEventRecorder
+    ) -> None:
+        import time as _time
+
+        llm = FakeLLM([make_response(content="slow")], delay_s=10.0)
+        # 步首检查必须是 False（否则会在发请求前就退出，测不到「请求中取消」）；
+        # 请求发出后的轮询返回 True，模拟用户此时点了取消。
+        state = {"checks": 0}
+
+        async def cancel_after_request_started() -> bool:
+            state["checks"] += 1
+            return state["checks"] > 1
+
+        loop = make_loop(
+            llm,
+            registry,
+            recorder,
+            Budget(limit_cny=10.0),
+            max_steps=5,
+            cancel_check=cancel_after_request_started,
+            cancel_poll_s=0.1,
+        )
+
+        start = _time.monotonic()
+        result = await loop.run(
+            phase=Phase.EXPLORE,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ToolContext(task_id="t1", workspace=ws),
+        )
+        elapsed = _time.monotonic() - start
+
+        assert result.stop_reason == StopReason.CANCELLED
+        assert elapsed < 3.0, f"取消耗时 {elapsed:.1f}s，远超轮询粒度"
+        # 请求已发出但被中止：不会再有第二次请求
+        assert len(llm.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_timeout_is_not_reported_as_cancellation(
+        self, ws: LocalWorkspace, registry: ToolRegistry, recorder: InMemoryEventRecorder
+    ) -> None:
+        """取消与超时是两种语义，不能互相冒充。"""
+        llm = FakeLLM([make_response(content="fast")])
+        loop = make_loop(
+            llm, registry, recorder, Budget(limit_cny=10.0), max_steps=5, cancel_poll_s=0.1
+        )
+        result = await loop.run(
+            phase=Phase.EXPLORE,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ToolContext(task_id="t1", workspace=ws),
+        )
+        assert result.stop_reason == StopReason.COMPLETED
