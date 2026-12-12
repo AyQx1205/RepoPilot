@@ -15,80 +15,151 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 from repopilot.domain.types import StopReason
 
-__all__ = ["ActionGuard", "ProgressGuard"]
+__all__ = ["ActionGuard", "ProgressGuard", "RepeatSignal"]
 
 
-def _action_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
+def _action_fingerprint(tool_name: str, arguments: dict[str, Any], state_version: int = 0) -> str:
     """生成动作指纹。
 
     参数规范化后哈希——同样的工具 + 同样的参数 = 同一个动作。
+
+    ``state_version`` 是**工作区版本号**，由调用方在写操作成功后递增。
+    它把"同样读一次"与"改动之后再读一次"区分开：后者是正确行为
+    （改完复查），不是卡死。真实评测里模型恰好因此被杀过——见
+    ``docs/PHASE4_PLAN.md`` 缺陷 1。
     """
     try:
         normalized = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
         normalized = str(arguments)
-    payload = f"{tool_name}\x00{normalized}".encode()
+    payload = f"{tool_name}\x00{normalized}\x00{state_version}".encode()
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class RepeatSignal:
+    """一次重复动作判定结果。
+
+    ``hard_stop=False``：只是干预——把提示回灌给模型，让它换思路，**阶段继续**。
+    ``hard_stop=True``：已达硬阈值，阶段必须退出，否则就是在烧预算。
+
+    **为什么必须分两级**：旧实现一触发就终止阶段，导致写进 messages 的
+    干预提示随阶段结束被丢弃（提示是死代码），模型从未获得纠正机会。
+    """
+
+    count: int
+    hard_stop: bool
 
 
 class ActionGuard:
     """重复动作检测。
 
-    **策略**：同一工具 + 同样参数重复调用 ≥ N 次时触发干预。
+    **策略（两级）**：
+
+    1. 同一动作累计达 ``repeat_threshold``（默认 2）→ **干预**：注入提示，阶段继续
+    2. 同一动作累计达 ``hard_stop_threshold``（默认 3）→ **终止阶段**
 
     为什么不是「完全禁止重复」：有些动作天然需要重复（如分页读文件时
     ``read_file`` 参数不同；``run_tests`` 在多轮迭代中参数相同但上下文已变）。
-    因此只检测**参数完全相同**的重复，且阈值为 2（第二次就告警）。
+    因此只检测**参数完全相同**的重复，且指纹含工作区版本号。
 
-    **为什么阈值是 2 而不是更高**：论文数据显示失败一次后成功率从 90.5%
-    掉到 57.2%。重复同一动作几乎必然是模型卡住了。
+    **为什么干预阈值是 2**：论文数据显示失败一次后成功率从 90.5%
+    掉到 57.2%。第二次相同动作就该提醒。
+
+    **为什么硬阈值是 3 而不是 2**：从"提醒"到"强制退出"留一次纠正机会。
+    实测中"读文件 → 改文件 → 再读同一文件确认"是正确行为，旧实现把它
+    判成卡死并立即终止，模型可用步数被砍到 3 步。
     """
 
-    def __init__(self, *, repeat_threshold: int = 2, window_size: int = 20) -> None:
+    def __init__(
+        self,
+        *,
+        repeat_threshold: int = 2,
+        hard_stop_threshold: int | None = None,
+        window_size: int = 20,
+    ) -> None:
         """初始化。
 
         Args:
-            repeat_threshold: 同一动作重复多少次触发（≥ 2）。
+            repeat_threshold: 同一动作重复多少次**干预**（≥ 2）。
+            hard_stop_threshold: 同一动作重复多少次**终止阶段**。
+                省略时自动取 ``repeat_threshold + 1``（始终留一次纠正机会）。
             window_size: 滑动窗口大小（只看最近 N 个动作）。
+
+        Raises:
+            ValueError: 干预阈值 < 2，或硬阈值不大于干预阈值。
         """
         if repeat_threshold < 2:
             raise ValueError("repeat_threshold 必须 ≥ 2")
+        hard_stop = repeat_threshold + 1 if hard_stop_threshold is None else hard_stop_threshold
+        if hard_stop <= repeat_threshold:
+            raise ValueError("hard_stop_threshold 必须 > repeat_threshold（否则干预没有意义）")
         self._threshold = repeat_threshold
+        self._hard_stop = hard_stop
         self._window: deque[str] = deque(maxlen=window_size)
         self._counts: dict[str, int] = {}
         self._interventions = 0
 
-    def observe(self, tool_name: str, arguments: dict[str, Any]) -> StopReason | None:
-        """观察一次工具调用。触发重复检测时返回停止原因。
+    def observe(
+        self, tool_name: str, arguments: dict[str, Any], *, state_version: int = 0
+    ) -> RepeatSignal | None:
+        """观察一次工具调用。
+
+        Args:
+            tool_name: 工具名。
+            arguments: 调用参数。
+            state_version: 当前工作区版本号（写操作成功后由调用方递增）。
 
         Returns:
-            触发重复检测返回 :attr:`StopReason.REPEATED_ACTION`，否则 None。
+            触发干预或硬停时返回 :class:`RepeatSignal`，否则 None。
         """
-        fp = _action_fingerprint(tool_name, arguments)
+        fp = _action_fingerprint(tool_name, arguments, state_version)
         self._window.append(fp)
         self._counts[fp] = self._counts.get(fp, 0) + 1
+        count = self._counts[fp]
 
-        if self._counts[fp] >= self._threshold:
+        if count >= self._hard_stop:
             self._interventions += 1
-            return StopReason.REPEATED_ACTION
+            return RepeatSignal(count=count, hard_stop=True)
+        if count >= self._threshold:
+            self._interventions += 1
+            return RepeatSignal(count=count, hard_stop=False)
         return None
 
-    def count_for(self, tool_name: str, arguments: dict[str, Any]) -> int:
+    def count_for(
+        self, tool_name: str, arguments: dict[str, Any], *, state_version: int = 0
+    ) -> int:
         """某动作已被调用多少次（用于生成干预提示）。"""
-        return self._counts.get(_action_fingerprint(tool_name, arguments), 0)
+        return self._counts.get(_action_fingerprint(tool_name, arguments, state_version), 0)
 
-    def intervention_hint(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    def intervention_hint(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        count: int | None = None,
+        state_version: int = 0,
+    ) -> str:
         """生成给模型的干预提示。
 
         明确告知「你已经重复过这个动作」，并给出替代方向。
+
+        Args:
+            count: 已知的重复次数（观察结果直接带过来，避免二次计算口径不一致）。
+            state_version: 未传 ``count`` 时用于重算计数。
         """
-        count = self.count_for(tool_name, arguments)
+        actual = (
+            count
+            if count is not None
+            else self.count_for(tool_name, arguments, state_version=state_version)
+        )
         return (
-            f"你已用完全相同的参数调用 `{tool_name}` {count} 次，结果不会改变。\n"
+            f"你已用完全相同的参数调用 `{tool_name}` {actual} 次，结果不会改变。\n"
             "请换一个做法：\n"
             "- 如果是搜索无结果 → 换关键词、换文件范围，或用 list_files 了解结构\n"
             "- 如果是读文件没找到内容 → 确认路径是否正确，或用 search_code 定位\n"

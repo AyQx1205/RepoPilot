@@ -1375,15 +1375,20 @@ RepoPilot/
 
 ## 十四、待确认清单
 
-| 项 | 核实方式 |
-|---|---|
-| **`qwen3.7-flash` 的 TPM / RPM 实际配额** | 与账户层级相关，需在百炼控制台确认 `[待核实: Phase 1.2 开工时查看]` |
-| **隐式缓存的命中判定规则** | 官方文档提到显式与隐式缓存，但隐式缓存的自动命中条件未核实 `[待核实: 查百炼「上下文缓存」文档]` |
-| **实测 `reasoning_tokens` / `cached_tokens` 是否出现在 `usage`** | 官方文档未确认字段名 `[待核实: Phase 1.2 冒烟测试时验证]` |
-| **`enable_thinking` 与 `reasoning_effort` / `thinking_budget` 的组合限制** | 官方明确「不要同时设置 `reasoning_effort` 和 `thinking_budget`」，其他组合限制未核实 `[待核实: Phase 1.2 实测]` |
-| **阶梯档位的判定口径** | 官方说明按「单次请求输入 token 数」分档，但多轮对话中历史消息是否计入、工具结果是否计入未逐字确认 `[待核实: Phase 1.2 用 32k 边界值实测验证]` |
-| **Batch 半价与缓存折扣互斥的精确规则** | 官方称「缓存折扣和批量折扣不可同时生效」 `[待核实: Phase 6 评测前实测]` |
-| **Phase 6 评测集来源** | Phase 6 前确认（自建 fixture vs 真实开源仓库） |
+> **2026-12-08 更新**：拿到真实 Key 后，`tests/llm/test_smoke.py` 4 项全部真机通过
+> （`DASHSCOPE_API_KEY=... pytest -m integration tests/llm/test_smoke.py -v`）。
+> 下表已按实测结果标注状态。
+
+| 项 | 核实方式 | 状态（2026-12-08 实测） |
+|---|---|---|
+| **`qwen3.7-flash` 的 TPM / RPM 实际配额** | 与账户层级相关，需在百炼控制台确认 | `[待核实]` 未观测到 429；单任务峰值约 3 请求/秒，远低于任何合理配额 |
+| **隐式缓存的命中判定规则** | 查百炼「上下文缓存」文档 | `[部分核实]` 隐式命中**确实存在**：评测日志出现 `cached_tokens=2560/2816`。命中条件仍未确认 |
+| **`reasoning_tokens` / `cached_tokens` 是否出现在 `usage`** | 冒烟测试验证 | ✅ **已核实**：两字段均存在。开思考 `reasoning_tokens=200`，关思考为 `null`；`cached_tokens` 无命中时为 0 |
+| **`enable_thinking` 与 `reasoning_effort` / `thinking_budget` 的组合限制** | 官方明确「不要同时设置」，其他组合未核实 | ✅ **已核实主路径**：`extra_body` 传 `enable_thinking` 生效（开→`reasoning_content` 有值、completion=203；关→无值、completion=1）。组合限制仍未穷举 |
+| **阶梯档位的判定口径** | 用 32k 边界值实测 | ✅ **已核实**：按**单次请求输入 token 合计**判定，历史消息与工具结果全部计入（评测中 `prompt_tokens` 随历史 2843→3243 增长），且实时回传的 `prompt_tokens` 与计费档位一致。**但 32k 边界本身无法真机探测**：D19 前置检查（软上限 30000）会先拒绝超限请求，越档行为只能由定价单测覆盖 |
+| **Token 估算系数精度**（新增，实测发现） | 真机对比估算与 `prompt_tokens` | ⚠️ **原文档「±20%」不成立**：108,000 个重复 ASCII 字符估算 27,001、实际 13,522（**高估 2 倍**，BPE 合并重复串）。普通代码约 3.5–4 字符/token；含 UUID/哈希/base64 的工具输出可能 2 字符/token（**低估风险**）。`safety_margin_tokens` 是对冲此风险的必要项，不是可选优化 |
+| **Batch 半价与缓存折扣互斥的精确规则** | 官方称「缓存折扣和批量折扣不可同时生效」 | `[待核实]` Phase 6 前实测 |
+| **Phase 6 评测集来源** | Phase 6 前确认（自建 fixture vs 真实开源仓库） | 暂定自建 fixture（当前 5 条，Phase 6 扩到 20–30 条） |
 
 ### 14.1 仓库来源范围（已确认）
 

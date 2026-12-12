@@ -60,10 +60,56 @@ class TestActionGuard:
         guard = ActionGuard(repeat_threshold=2)
         assert guard.observe("read_file", {"path": "a.py"}) is None
 
-    def test_second_identical_call_triggers(self) -> None:
+    def test_second_identical_call_intervenes_without_stopping(self) -> None:
+        """第二次相同动作只**干预**：阶段必须继续，否则干预提示送不到模型。"""
         guard = ActionGuard(repeat_threshold=2)
         guard.observe("read_file", {"path": "a.py"})
-        assert guard.observe("read_file", {"path": "a.py"}) == StopReason.REPEATED_ACTION
+        signal = guard.observe("read_file", {"path": "a.py"})
+        assert signal is not None
+        assert signal.count == 2
+        assert signal.hard_stop is False
+
+    def test_third_identical_call_hard_stops(self) -> None:
+        """第三次相同动作才终止：从"提醒"到"强制退出"留一次纠正机会。"""
+        guard = ActionGuard(repeat_threshold=2)
+        guard.observe("read_file", {"path": "a.py"})
+        assert guard.observe("read_file", {"path": "a.py"}).hard_stop is False
+        signal = guard.observe("read_file", {"path": "a.py"})
+        assert signal is not None
+        assert signal.count == 3
+        assert signal.hard_stop is True
+
+    def test_hard_stop_threshold_must_exceed_repeat_threshold(self) -> None:
+        with pytest.raises(ValueError, match="hard_stop_threshold"):
+            ActionGuard(repeat_threshold=3, hard_stop_threshold=3)
+
+    def test_hard_stop_defaults_to_repeat_plus_one(self) -> None:
+        guard = ActionGuard(repeat_threshold=4)
+        assert guard.observe("list_files", {}) is None  # count=1
+        assert guard.observe("list_files", {}) is None  # count=2
+        assert guard.observe("list_files", {}) is None  # count=3
+        assert guard.observe("list_files", {}).hard_stop is False  # count=4 = 干预阈值
+        assert guard.observe("list_files", {}).hard_stop is True  # count=5 = 硬阈值
+
+    def test_state_version_change_resets_repeat_detection(self) -> None:
+        """改动工作区之后再读同一文件，是**新动作**，不是卡死。
+
+        真实评测里模型"读文件 → 改文件 → 再读同一文件确认"被旧实现
+        判成重复并直接终止阶段（见 docs/PHASE4_PLAN.md 缺陷 1）。
+        """
+        guard = ActionGuard(repeat_threshold=2)
+        assert guard.observe("read_file", {"path": "a.py"}, state_version=0) is None
+        assert guard.observe("read_file", {"path": "a.py"}, state_version=1) is None
+        assert guard.observe("read_file", {"path": "a.py"}, state_version=2) is None
+
+    def test_same_state_version_still_detects_stuck_loop(self) -> None:
+        """工作区没变时反复读同一文件，仍然要检出（不能因版本机制失效）。"""
+        guard = ActionGuard(repeat_threshold=2)
+        for _ in range(2):
+            guard.observe("read_file", {"path": "a.py"}, state_version=3)
+        signal = guard.observe("read_file", {"path": "a.py"}, state_version=3)
+        assert signal is not None
+        assert signal.hard_stop is True
 
     def test_different_args_do_not_trigger(self) -> None:
         guard = ActionGuard(repeat_threshold=2)
@@ -75,11 +121,12 @@ class TestActionGuard:
         guard.observe("read_file", {"path": "a.py"})
         assert guard.observe("search_code", {"path": "a.py"}) is None
 
-    def test_threshold_three_needs_three_calls(self) -> None:
+    def test_threshold_three_needs_four_calls_to_stop(self) -> None:
         guard = ActionGuard(repeat_threshold=3)
         assert guard.observe("list_files", {}) is None
         assert guard.observe("list_files", {}) is None
-        assert guard.observe("list_files", {}) == StopReason.REPEATED_ACTION
+        assert guard.observe("list_files", {}).hard_stop is False  # 达干预阈值
+        assert guard.observe("list_files", {}).hard_stop is True  # 达硬阈值
 
     def test_intervention_count_increments(self) -> None:
         guard = ActionGuard(repeat_threshold=2)
@@ -129,7 +176,10 @@ class TestActionGuard:
         guard = ActionGuard(repeat_threshold=2)
         assert guard.observe("read_file", {"path": "a.py"}) is None
         assert guard.observe("read_file", {"path": "b.py"}) is None
-        assert guard.observe("read_file", {"path": "a.py"}) == StopReason.REPEATED_ACTION
+        signal = guard.observe("read_file", {"path": "a.py"})
+        assert signal is not None
+        assert signal.count == 2
+        assert signal.hard_stop is False
 
 
 class TestProgressGuard:

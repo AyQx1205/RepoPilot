@@ -56,6 +56,14 @@ logger = get_logger(__name__)
 # 循环通过这个回调注入，既保持自身职责单一，又不会漏掉裁剪时机。
 ContextTrimmer = Callable[[list[Message], int], tuple[list[Message], bool]]
 
+# 会改变工作区的工具。成功调用后递增工作区版本号，参与重复动作指纹。
+#
+# **为什么是硬编码集合而不是查工具元数据**：工具元数据里有 ``risk_level``
+# （L0/L1/L2），但那描述的是**风险**而非「是否改变工作区」——未来若出现
+# "可逆但会写"的工具，两者会分叉。这里保持显式，新增写工具时必须同步登记，
+# 漏登记的后果是"改完再读"被误判为重复（可观测，不会静默错）。
+_MUTATING_TOOLS = frozenset({"apply_patch"})
+
 # 协作式取消回调：每步开头 await 一次，返回 True 则立即停止。
 # 用回调而非直接依赖 infra 的 CancelFlag——runtime 不依赖上层模块。
 CancelCheck = Callable[[], Awaitable[bool]]
@@ -72,6 +80,9 @@ class AgentLoopConfig:
     finish_on_no_tool_calls: bool = True
     # 重复动作检测阈值
     repeat_threshold: int = 2
+    # 重复动作**硬停**阈值：达此值终止阶段。必须 > repeat_threshold，
+    # 否则「干预」与「终止」同时发生，干预提示永远送不到模型（旧实现的缺陷）。
+    repeat_hard_stop_threshold: int = 3
     # 上下文裁剪回调；None 表示不裁剪（仅用于单元测试与极短任务）
     context_trimmer: ContextTrimmer | None = None
     # 协作式取消回调；None 表示不检查（单元测试与离线评测）。
@@ -139,7 +150,13 @@ class AgentLoop:
         self._recorder = recorder
         self._budget = budget
         self._config = config or AgentLoopConfig()
-        self._action_guard = ActionGuard(repeat_threshold=self._config.repeat_threshold)
+        self._action_guard = ActionGuard(
+            repeat_threshold=self._config.repeat_threshold,
+            hard_stop_threshold=self._config.repeat_hard_stop_threshold,
+        )
+        # 工作区版本号：只在写操作成功后递增，参与动作指纹。
+        # 让「改动之后再读同一文件」不再被误判为卡死。
+        self._state_version = 0
 
     async def run(
         self,
@@ -330,7 +347,7 @@ class AgentLoop:
             # ---- 执行工具调用 ----
             step_stop: StopReason | None = None
             for tool_call in response.tool_calls:
-                record, intervention = await self._execute_tool_call(
+                record, hard_stop = await self._execute_tool_call(
                     tool_call.id,
                     tool_call.name,
                     tool_call.arguments,
@@ -344,8 +361,10 @@ class AgentLoop:
                     # 工具在执行中被取消：立刻收尾，不要再发模型请求。
                     step_stop = StopReason.CANCELLED
                     break
-                if intervention is not None:
-                    step_stop = intervention
+                if hard_stop is not None:
+                    # 已达硬阈值：干预提示已进 messages，但重复本身就是卡死信号，
+                    # 再发请求只会再拿一个相同动作。
+                    step_stop = hard_stop
                     break
 
             if step_stop is not None:
@@ -354,7 +373,9 @@ class AgentLoop:
                     "用户取消：进行中的工具执行已被终止"
                     if step_stop is StopReason.CANCELLED
                     else self._action_guard.intervention_hint(
-                        tool_records[-1].tool_name, tool_records[-1].arguments
+                        tool_records[-1].tool_name,
+                        tool_records[-1].arguments,
+                        state_version=self._state_version,
                     )
                 )
                 break
@@ -455,7 +476,8 @@ class AgentLoop:
         """执行一次工具调用并把结果加入消息历史。
 
         Returns:
-            ``(调用记录, 触发的停止原因或 None)``。
+            ``(调用记录, 硬停原因或 None)``。**只有硬停才返回停止原因**：
+            单次重复只注入干预提示并让阶段继续（见 :class:`ActionGuard`）。
         """
         self._recorder.record(
             EventType.TOOL_CALL,
@@ -465,8 +487,12 @@ class AgentLoop:
 
         result = await self._registry.invoke(tool_name, arguments, ctx, phase)
 
+        # 写操作成功后递增工作区版本：之后的「同一读动作」是新动作
+        if result.ok and tool_name in _MUTATING_TOOLS:
+            self._state_version += 1
+
         # 重复动作检测（工具执行后判断，这样第一次调用能看到结果）
-        intervention = self._action_guard.observe(tool_name, arguments)
+        signal = self._action_guard.observe(tool_name, arguments, state_version=self._state_version)
 
         error_code = result.error.code if result.error else None
         summary = _summarize_result(result)
@@ -503,16 +529,30 @@ class AgentLoop:
             result_summary=summary[:300],
         )
 
-        # 重复动作时追加干预提示
-        if intervention is not None:
+        # 重复动作：先记事件（Phase 5 前端要能解释"为什么被叫停"），再决定
+        # 是只干预还是终止阶段。
+        if signal is not None:
+            self._recorder.record(
+                EventType.TOOL_REPEAT,
+                phase=phase,
+                payload={
+                    "step": step,
+                    "tool": tool_name,
+                    "count": signal.count,
+                    "hard_stop": signal.hard_stop,
+                    "state_version": self._state_version,
+                },
+            )
             messages.append(
                 Message(
                     role="user",
-                    content=self._action_guard.intervention_hint(tool_name, arguments),
+                    content=self._action_guard.intervention_hint(
+                        tool_name, arguments, count=signal.count
+                    ),
                 )
             )
 
-        return record, intervention
+        return record, (StopReason.REPEATED_ACTION if signal and signal.hard_stop else None)
 
     # ------------------------------------------------------------ 上下文裁剪
     def _apply_trimmer(

@@ -387,18 +387,24 @@ class TestLimits:
 
 # ------------------------------------------------------------------ 守卫
 class TestGuards:
-    async def test_repeated_action_detected(
+    async def test_repeated_action_intervenes_then_hard_stops(
         self,
         registry: ToolRegistry,
         recorder: InMemoryEventRecorder,
         ctx: ToolContext,
     ) -> None:
-        """重复动作检测：同一工具 + 同样参数第二次就停。"""
+        """重复动作：第 2 次只干预并继续，第 3 次才终止。
+
+        **为什么必须断言"继续"**：旧实现在第 2 次就终止阶段，写进 messages 的
+        干预提示随阶段结束被丢弃（提示是死代码），模型从未看到过它。
+        这里用 `len(llm.requests)` 证明第 3 个请求确实发出去了。
+        """
         same = {"directory": ".", "pattern": "*.py"}
         llm = FakeLLM(
             [
                 make_response(tool_calls=[tc("list_files", same, call_id="c1")]),
                 make_response(tool_calls=[tc("list_files", same, call_id="c2")]),
+                make_response(tool_calls=[tc("list_files", same, call_id="c3")]),
                 make_response(content="永远不会走到这里"),
             ]
         )
@@ -412,10 +418,38 @@ class TestGuards:
         )
 
         assert result.stop_reason == StopReason.REPEATED_ACTION
-        assert result.steps_taken == 2
-        assert len(llm.requests) == 2, "触发重复检测后不应再发模型请求"
-        # 干预提示必须回灌给模型
+        assert result.steps_taken == 3, "第 2 次重复应继续，第 3 次才硬停"
+        assert len(llm.requests) == 3, "硬停后不应再发模型请求"
+        # 干预提示必须在第 3 个请求之前真正进入消息历史
         assert any("换一个做法" in m.content for m in result.messages if m.role == "user")
+
+    async def test_repeated_action_emits_repeat_event(
+        self,
+        registry: ToolRegistry,
+        recorder: InMemoryEventRecorder,
+        ctx: ToolContext,
+    ) -> None:
+        """重复动作必须落事件，否则事后无法解释"为什么被叫停"。"""
+        same = {"directory": ".", "pattern": "*.py"}
+        llm = FakeLLM(
+            [
+                make_response(tool_calls=[tc("list_files", same, call_id="c1")]),
+                make_response(tool_calls=[tc("list_files", same, call_id="c2")]),
+                make_response(tool_calls=[tc("list_files", same, call_id="c3")]),
+            ]
+        )
+        loop = make_loop(llm, registry, recorder, Budget(limit_cny=5.0), max_steps=10)
+
+        await loop.run(
+            phase=Phase.EXPLORE,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ctx,
+        )
+
+        repeats = recorder.events_by_type(EventType.TOOL_REPEAT)
+        assert [e.payload["count"] for e in repeats] == [2, 3]
+        assert [e.payload["hard_stop"] for e in repeats] == [False, True]
 
     async def test_repeated_action_hint_names_tool(
         self,
@@ -428,6 +462,7 @@ class TestGuards:
             [
                 make_response(tool_calls=[tc("list_files", same, call_id="c1")]),
                 make_response(tool_calls=[tc("list_files", same, call_id="c2")]),
+                make_response(tool_calls=[tc("list_files", same, call_id="c3")]),
             ]
         )
         loop = make_loop(llm, registry, recorder, Budget(limit_cny=5.0), max_steps=10)
@@ -440,6 +475,79 @@ class TestGuards:
         )
 
         assert "list_files" in result.stop_explanation
+
+    async def test_read_patch_read_is_not_repeat(
+        self,
+        registry: ToolRegistry,
+        recorder: InMemoryEventRecorder,
+        ctx: ToolContext,
+    ) -> None:
+        """读 → 改 → 再读同一文件：不是卡死，不能被终止。
+
+        这是真实评测里实际发生的误杀：fix 阶段在第 3 步（"改完再读一眼确认"）
+        就被 ``repeated_action`` 终止，模型只拿到 3 步就被强制收尾。
+        修法是让指纹包含工作区版本号——写操作成功后版本 +1，旧动作不再相同。
+        """
+        read_args = {"path": "src/app.py"}
+        patch_args = {
+            "path": "src/app.py",
+            "old_content": "    return None",
+            "new_content": "    return {'ok': False}",
+        }
+        llm = FakeLLM(
+            [
+                make_response(tool_calls=[tc("read_file", read_args, call_id="c1")]),
+                make_response(tool_calls=[tc("apply_patch", patch_args, call_id="c2")]),
+                make_response(tool_calls=[tc("read_file", read_args, call_id="c3")]),
+                make_response(content="修改完成"),
+            ]
+        )
+        loop = make_loop(llm, registry, recorder, Budget(limit_cny=5.0), max_steps=10)
+
+        result = await loop.run(
+            phase=Phase.FIX,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ctx,
+        )
+
+        assert result.stop_reason == StopReason.COMPLETED
+        assert result.steps_taken == 4, "改完复查不应被当成重复动作"
+        assert recorder.events_by_type(EventType.TOOL_REPEAT) == []
+
+    async def test_same_read_without_write_is_still_repeat(
+        self,
+        registry: ToolRegistry,
+        recorder: InMemoryEventRecorder,
+        ctx: ToolContext,
+    ) -> None:
+        """工作区没变时反复读同一文件，仍必须检出（版本机制不能拆掉护栏）。"""
+        read_args = {"path": "src/app.py"}
+        same_patch = {
+            "path": "src/app.py",
+            "old_content": "    return None",
+            "new_content": "    return {'ok': False}",
+        }
+        llm = FakeLLM(
+            [
+                # 先有一次真实写操作，把 state_version 抬到 1
+                make_response(tool_calls=[tc("apply_patch", same_patch, call_id="c0")]),
+                make_response(tool_calls=[tc("read_file", read_args, call_id="c1")]),
+                make_response(tool_calls=[tc("read_file", read_args, call_id="c2")]),
+                make_response(tool_calls=[tc("read_file", read_args, call_id="c3")]),
+                make_response(content="不会走到这里"),
+            ]
+        )
+        loop = make_loop(llm, registry, recorder, Budget(limit_cny=5.0), max_steps=10)
+
+        result = await loop.run(
+            phase=Phase.FIX,
+            system_prompt=SYSTEM_PROMPT,
+            initial_messages=[],
+            ctx=ctx,
+        )
+
+        assert result.stop_reason == StopReason.REPEATED_ACTION
 
     async def test_different_arguments_do_not_trigger_repeat(
         self,

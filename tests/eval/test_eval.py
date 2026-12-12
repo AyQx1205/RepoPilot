@@ -348,9 +348,16 @@ class TestEvalReport:
 
 
 class TestDecisionTree:
-    def test_all_pass_recommends_phase2(self) -> None:
+    def test_all_pass_keeps_current_model(self) -> None:
+        """全部达标时的动作是「保持当前模型」，**不是**建议换更大模型。
+
+        这条文案承载决策意图：达标后换 qwen4-max 会让成本翻倍而收益未知，
+        属于典型的"指标好看但工程上亏本"。
+        """
         report = EvalReport(metrics=tuple(make_metrics() for _ in range(5)))
-        assert "Phase 2" in apply_decision_tree(report)
+        action = apply_decision_tree(report)
+        assert "保持当前模型" in action
+        assert "qwen4-max" not in action
 
     def test_mid_localization_recommends_stage_routing(self) -> None:
         metrics = [make_metrics(localization=i < 3) for i in range(5)]

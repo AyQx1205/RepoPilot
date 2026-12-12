@@ -36,7 +36,7 @@ THRESHOLDS: dict[str, float] = {
 
 # 决策树：观察 → 动作
 DECISION_TABLE: tuple[tuple[str, str], ...] = (
-    ("全部达标", "进入 Phase 2，保持 qwen3.7-flash"),
+    ("全部达标", "保持当前模型，进入下一阶段（不要为了「更稳」换更大模型：成本翻倍而收益未知）"),
     (
         "定位正确率 50%–70%",
         "改 plan / fix 阶段用 qwen4-max，其余用 flash（D20 阶段级模型路由），复测同一批 fixture",

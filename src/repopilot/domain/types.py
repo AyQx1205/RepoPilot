@@ -139,6 +139,10 @@ class EventType(StrEnum):
     LLM_RESPONSE = "llm.response"
     TOOL_CALL = "tool.call"
     TOOL_RESULT = "tool.result"
+    # 同一动作重复调用。payload 带 count / hard_stop / state_version，
+    # 用于解释"为什么被叫停"——只记重复不记次数，事后无法区分
+    # 「提醒一次后模型改了思路」与「一直卡到硬阈值」。
+    TOOL_REPEAT = "tool.repeat"
     PATCH_APPLIED = "patch.applied"
     PATCH_REJECTED = "patch.rejected"
     TEST_FINISHED = "test.finished"

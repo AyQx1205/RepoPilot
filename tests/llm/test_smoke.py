@@ -20,7 +20,7 @@ import pytest
 
 from repopilot.config import load_models_config
 from repopilot.llm.base import LLMRequest, Message, ToolSchema
-from repopilot.llm.openai_compatible import OpenAICompatibleClient
+from repopilot.llm.openai_compatible import OpenAICompatibleClient, estimate_request_input_tokens
 
 pytestmark = [
     pytest.mark.integration,
@@ -146,34 +146,44 @@ class TestRealEndpoint:
 
     @pytest.mark.asyncio
     async def test_tier_boundary_probe(self, real_client: OpenAICompatibleClient) -> None:
-        """探测阶梯档位判定口径：输入接近 32k 时报告的 prompt_tokens 是多少。
+        """探测输入 token 的估算口径：守卫估算与真实 prompt_tokens 的关系。
 
-        这是 D19 的关键：必须确认「输入 token」是否包含多轮历史与工具结果。
-        做法：构造约 30k token 的单条消息，看 prompt_tokens 是否接近 30k。
+        这是 D19 的关键：必须确认「输入 token」是否包含多轮历史与工具结果，
+        以及**估算是否偏低**——偏低会漏放 >32k 的请求，付 3 倍价。
+
+        **为什么探不到 32k 边界**：客户端在发请求前有 D19 前置检查
+        （``input_soft_limit_tokens=30000``），估算超过即拒绝发送。真实调用
+        永远落在 tier_32k 内，32k 越档行为只能由定价单测覆盖。
+
+        **为什么不用 "4 字符 ≈ 1 token" 推长度**：实测 108,000 个重复 ``x``
+        只有 13,522 token（约 8:1），重复串会被 BPE 高度合并。"4 字符/token"
+        只对普通代码文本近似成立，对重复串偏差可达 2 倍。
         """
-        # 约 30k token 的 ASCII 文本（4 字符 ≈ 1 token）
-        filler = "x" * 120_000
+        # 108,000 字符 ≈ 13.5k token（实测）；比这更大的填充会先被 D19 拦下
+        filler = "x" * 108_000
+        request = LLMRequest(
+            messages=[Message(role="user", content=f"以下是填充文本：\n{filler}\n\n只回答 OK。")],
+            phase="explore",
+            max_output_tokens=16,
+        )
+        estimated = estimate_request_input_tokens(request)
         try:
-            response = await real_client.complete(
-                LLMRequest(
-                    messages=[
-                        Message(role="user", content=f"以下是填充文本：\n{filler}\n\n只回答 OK。")
-                    ],
-                    phase="explore",
-                    max_output_tokens=16,
-                )
-            )
+            response = await real_client.complete(request)
         finally:
             await real_client.aclose()
 
         usage = response.cost.usage
-        print("\n=== 档位判定口径实测 ===")
-        print(f"  填充 120,000 字符 → prompt_tokens = {usage.prompt_tokens}")
+        print("\n=== 输入 token 口径实测 ===")
+        print(f"  填充 {len(filler):,} 字符 → 估算 {estimated:,} / 实际 {usage.prompt_tokens:,}")
+        print(f"  字符/token = {len(filler) / max(usage.prompt_tokens, 1):.2f}")
         print(f"  命中档位 = {response.cost.pricing_tier}")
         print(f"  成本 = ¥{response.cost.cost_cny}")
-        print("  结论：prompt_tokens 是否包含全部输入内容")
 
-        assert usage.prompt_tokens > 25_000
-        # 关键：档位必须与实际 prompt_tokens 一致
+        # 前提校验：确认这次真的发了大载荷（否则下面的性质断言无意义）
+        assert usage.prompt_tokens > 10_000
+        # 安全性质：估算不得低于真实值。估低了会让 >32k 的请求通过前置检查，
+        # 从而在供应商侧越档计费（Qwen 越档单价涨 3.1 倍）。
+        assert estimated >= usage.prompt_tokens
+        # 档位必须与实际 prompt_tokens 一致
         expected_tier = "tier_32k" if usage.prompt_tokens <= 32_000 else "tier_256k"
         assert response.cost.pricing_tier == expected_tier
