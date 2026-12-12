@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,9 @@ from git import Repo
 from repopilot.exceptions import BusinessError, InfraError
 from repopilot.workspace.git_ops import GitOps, validate_public_repo_url
 from repopilot.workspace.local import LocalWorkspace
+
+# 只有传输层错误码才允许 skip。其余错误码说明是代码或仓库状态问题，必须 fail。
+_TRANSPORT_ERRORS = frozenset({"git_clone_failed", "git_clone_unexpected", "git_clone_timeout"})
 
 
 @pytest.fixture
@@ -325,16 +329,32 @@ class TestClone:
     @pytest.mark.integration
     @pytest.mark.slow
     def test_clone_real_public_repo(self, tmp_path: Path) -> None:
-        """真实克隆一个小型公开仓库（需要网络）。"""
+        """真实克隆一个小型公开仓库（需要网络）。
+
+        地址可用 ``REPOPILOT_TEST_REPO_URL`` 覆盖：本机实测 ``curl github.com``
+        直接超时（http=000），镜像可达。**覆盖的只是地址，判定语义不变**。
+
+        原有实现把任何 ``InfraError`` / ``BusinessError`` 都 skip 成
+        「网络不可用」——这等于「clone 逻辑坏了」也被 skip 掩盖，
+        是最典型的一种「验证缺失」。现在按错误码分流：
+        只有传输层错误（``git_clone_failed`` / ``git_clone_unexpected``）才 skip，
+        仓库不存在 / 需要认证 / URL 校验拒绝一律 fail。
+        """
+        url = os.environ.get("REPOPILOT_TEST_REPO_URL", "https://github.com/octocat/Hello-World")
         try:
-            repo = GitOps.clone(
-                "https://github.com/octocat/Hello-World",
-                tmp_path / "hello",
-                timeout_s=120.0,
+            repo = GitOps.clone(url, tmp_path / "hello", timeout_s=120.0)
+        except BusinessError as exc:
+            pytest.fail(
+                f"克隆被业务规则拒绝（URL 校验或仓库状态异常，不是网络问题）：{exc.code} {exc.message}"
             )
-        except (InfraError, BusinessError) as exc:
-            pytest.skip(f"网络不可用或仓库不可达：{exc}")
+        except InfraError as exc:
+            if exc.code not in _TRANSPORT_ERRORS:
+                pytest.fail(f"克隆失败且错误码不属于传输层：{exc.code} {exc.message}")
+            pytest.skip(f"网络不可用（{exc.code}），非代码缺陷：{exc.message}")
+
         assert repo.head.commit.hexsha
+        # depth=1 是刻意设计（只要当前快照，省时间省磁盘），守住它别退化成全量历史
+        assert len(list(repo.iter_commits())) == 1
         ws = LocalWorkspace(tmp_path / "hello", repo=repo)
         assert ws.list_files()
 

@@ -380,7 +380,10 @@ class TestStaleWorkspaceSweep:
 
         root = _Path(wsettings.workspace_root)
         orphan = root / "task-orphan"
-        orphan.mkdir(parents=True)
+        # exist_ok=True：上一轮若在 setup 之后中断（进程被杀/断言失败），这个目录会残留，
+        # 下次跑就撞 FileExistsError —— 用例变成不可重复执行。断言部分不受影响：
+        # 真正的验证是「sweep 之后那个目录不存在」。
+        orphan.mkdir(parents=True, exist_ok=True)
         (orphan / "calc.py").write_text("x = 1\n", encoding="utf-8")
         await store.register_workspace(
             snapshot.task_id, root_path=str(orphan), workspace_type="local"

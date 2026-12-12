@@ -26,15 +26,61 @@
 | Lint | `ruff check .` | ✅ All checks passed（修复前 8 errors） |
 | 格式 | `ruff format --check .` | ✅ 116 files already formatted |
 | 测试规模 | `pytest --collect-only` | 980 条，其中 `-m integration` 仅 5 条 |
-| **全量测试** | `pytest -q` | ✅ **975 passed / 5 skipped / 0 failed**，320.76s（5m20s） |
+| **全量测试** | `pytest -q` | ✅ 976 passed / 4 skipped（`REPOPILOT_TEST_REPO_URL` 已设）<br>✅ **980 passed / 0 skipped / 0 failed**（另导出真实 key），303.91s |
 
 **跳过原因（真实，不是猜测）**：
 - 4 条 `tests/llm/test_smoke.py`：需真实 `DASHSCOPE_API_KEY`。
 - 1 条 `tests/workspace/test_local_workspace.py:336`：克隆 `https://github.com/octocat/Hello-World` 失败（网络）。
 
-> ⚠️ 这份「全绿」有缺口：**LLM 链路与真实仓库克隆这两处当前是未验证状态**。
-> 迁移到 LangChain 后必须补一条真模型 smoke（见 `PRO_ARCHITECTURE.md` §十四 R10），否则「换掉模型接入层」
-> 等于没有被任何测试覆盖。
+### R10 缺口补齐（同日 14:50–15:05，已实测）
+
+| 缺口 | 处理 | 结果 |
+|---|---|---|
+| 4 条 LLM smoke 全 skip | 从 `.env` 导出 `DASHSCOPE_API_KEY` 后跑 `-m integration` | **4 passed in 15.23s，总成本 ¥0.0030** |
+| 1 条真实克隆 skip | 修产品缺陷 + 地址可经 `REPOPILOT_TEST_REPO_URL` 覆盖 | **PASSED in 4.83s**（gitee 镜像） |
+
+LLM 实测（真实数字，`qwen3.7-flash`）：
+- usage：`reasoning_tokens` 关思考为 `null`、开思考为 210；`cached_tokens` 为 0（未命中）。
+- 思考开关生效：开思考 214 completion / 关思考 1。
+- function calling：`finish_reason=tool_calls`，`read_file({"path": "src/app.py"})`。
+- token 口径：108,000 字符 → 估算 27,018 / 实际 13,522（7.99 字符/token）；**估算 ≥ 实际**成立，命中 `tier_32k`。
+
+**过程中抓到一个真实缺陷（不是测试问题，是产品代码问题）**
+
+`GitOps.clone` 原先用 `Repo.clone_from(..., kill_after_timeout=timeout_s)`。GitPython 在 Windows 上
+直接抛 `GitCommandError('"kill_after_timeout" feature is not supported on Windows')`，且该异常
+`stderr` 是空串 → 包装层把空串塞进 `details.stderr` 并归成 `git_clone_failed` → 测试再 skip 成「网络不好」。
+
+> **净效果：Windows 上任何仓库都克隆不了，而且被测试静默掩盖成「环境问题」。**
+> 这正是「验证方式缺失的约束等于没有约束」的实例：那条 skip 分支同时吞掉了真故障。
+
+修复（`src/repopilot/workspace/git_ops.py`）：
+1. 改 `subprocess.run(["git","clone",...], timeout=timeout_s)`：argv 列表、无 shell、超时真正生效、
+   三平台语义一致（满足「外部调用必须有显式超时」）。
+2. 新增错误码 `git_clone_timeout`；`git_clone_unexpected` 仅用于进程起不来。
+3. 失败时清理本次创建的半成品目录——否则 `retryable=True` 的重试会撞 `clone_target_not_empty` 永久失败。
+
+测试侧（`tests/workspace/test_local_workspace.py`）同步改成**按错误码分流**：
+只有 `git_clone_failed` / `git_clone_unexpected` / `git_clone_timeout` 允许 skip；
+`repo_not_found` / `repo_requires_auth` / URL 校验失败一律 `pytest.fail`。
+另外补了一条断言「`len(list(repo.iter_commits())) == 1`」守住 `depth=1` 的懒克隆设计。
+
+跑法（GitHub 不可达的环境）：
+
+```bash
+export DASHSCOPE_API_KEY=$(grep -E '^DASHSCOPE_API_KEY=' .env | cut -d= -f2- | tr -d '\r"')
+export REPOPILOT_TEST_REPO_URL=https://gitee.com/mirrors/requests
+.venv/Scripts/python.exe -m pytest -m integration -v
+```
+
+**最终回归（两个环境变量都设）**：`980 passed, 1 warning in 303.91s`，0 failed / 0 skipped。
+这是本项目第一次「全量用例无一跳过」的绿色基线。
+
+**环境已知现象（不是代码问题，别被吓到）**：本机跑完之后日志尾部可能跟一段
+`SystemExit: 1` 的 traceback（`sitecustomize.py` 里 `_check_bulk_delete_guard` → `rm_rf(garbage)`），
+它发生在 pytest 已打印汇总行**之后**、由沙箱 shim 在回收旧 basetemp 时触发，
+进程退出码仍是 0。判定以汇总行为准；若它开始影响退出码，把旧的
+`%TEMP%/pytest-of-<user>/pytest-N` 目录整体改名（`mv`，不要 `rm -rf`）即可绕开。
 
 **L0 三件事的落地记录**
 

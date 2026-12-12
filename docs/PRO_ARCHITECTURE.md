@@ -531,7 +531,7 @@ D30 为缓冲；任何阶段超期 >2 天，按 §十四 砍功能，不延工�
 | R7 | 20 条真实评测难以构造且烧钱 | 高 | 高 | 用单仓库历史 bugfix commit 反向构造（revert 修复）；单条成本上限 ¥0.5，总预算 ¥20；dry-run 先行 |
 | R8 | 工期紧 | 高 | 中 | 砍功能清单见下 |
 | R9 | 32k 成本断崖被破坏 | 中 | 中 | 保留 assembler 预算裁剪；每次 LLM 调用前断言输入 token < 32k，越档写事件 |
-| R10 | 基线里 4 条 LLM smoke 全 skip（缺 key）、1 条真实克隆失败 | 已发生 | 中 | 换栈后必须补一条**真模型** smoke + 一条真实公开仓库克隆用例，否则 LangChain 接入层零覆盖 |
+| R10 | 基线里 4 条 LLM smoke 全 skip（缺 key）、1 条真实克隆失败 | 已发生 | 中 | ✅ **已关闭（2026-12-12）**：LLM 4 条真跑通过（¥0.003）；克隆失败实为 `kill_after_timeout` 在 Windows 不支持，已改 subprocess + 按错误码分流，详见 `MIGRATION.md` §二 |
 
 **可砍功能（按顺序砍，不影响验收主线）**：用户 JWT 多用户 → Langfuse 自托管（改 Cloud）→ Groovy/多语言 AST → 向量重排 → SSE 流式 → 简易前端页面。
 

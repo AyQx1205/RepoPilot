@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from git import GitCommandError, InvalidGitRepositoryError, Repo
+from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
 
 from repopilot.exceptions import BusinessError, InfraError
 from repopilot.logging import get_logger
@@ -147,6 +147,8 @@ class GitOps:
         logger.info("git_clone_start", url=validated, target=str(target_dir), depth=depth)
 
         import os
+        import shutil
+        import subprocess
 
         # 禁用交互式凭据提示：公开仓库不需要凭据，若弹窗会挂起
         env = {
@@ -156,17 +158,44 @@ class GitOps:
             "GCM_INTERACTIVE": "never",
         }
 
+        # **不用 GitPython 的 ``Repo.clone_from``**：它的 ``kill_after_timeout`` 在 Windows
+        # 上直接抛 ``GitCommandError('"kill_after_timeout" feature is not supported on Windows')``，
+        # 且该异常 stderr 为空串——于是「平台不支持」被伪装成「克隆失败」，
+        # 在 Windows 上等于**任何仓库都克隆不了**（2026-12-12 实测发现，此前被测试 skip 掩盖）。
+        # 统一走 subprocess：argv 列表、无 shell、显式 timeout 真正生效、三平台语义一致。
+        created_dir = not target_dir.exists()
+        cmd = ["git", "clone", "--depth", str(depth), "--", validated, str(target_dir)]
         try:
-            repo = Repo.clone_from(
-                validated,
-                str(target_dir),
-                depth=depth,
-                no_single_branch=False,
+            completed = subprocess.run(  # noqa: S603 - argv 列表、无 shell、URL 已白名单校验
+                cmd,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
                 env=env,
-                kill_after_timeout=timeout_s,
+                check=False,
             )
-        except GitCommandError as exc:
-            stderr = (exc.stderr or "")[:500] if isinstance(exc.stderr, str) else str(exc)[:500]
+        except subprocess.TimeoutExpired as exc:
+            raise InfraError(
+                f"克隆仓库超时（>{timeout_s}s）：{validated}",
+                code="git_clone_timeout",
+                details={"url": validated, "timeout_s": timeout_s},
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            raise InfraError(
+                f"无法启动 git 进程：{type(exc).__name__}",
+                code="git_clone_unexpected",
+                details={"url": validated, "error": str(exc)[:500]},
+                retryable=False,
+            ) from exc
+
+        if completed.returncode != 0:
+            stderr = (completed.stderr or completed.stdout or "")[:500]
+            # 失败时清理半成品：否则 ``retryable=True`` 的重试会撞上
+            # ``clone_target_not_empty`` 而永久失败。只删本次创建的目录。
+            if created_dir:
+                shutil.rmtree(target_dir, ignore_errors=True)
             # 区分「仓库不存在/私有」与「网络问题」
             lower = stderr.lower()
             if (
@@ -180,7 +209,7 @@ class GitOps:
                     details={"url": validated, "stderr": stderr},
                     hint="确认仓库存在且为公开仓库",
                     retryable=False,
-                ) from exc
+                )
             if "authentication" in lower or "permission" in lower or "403" in lower:
                 raise BusinessError(
                     f"仓库需要认证（可能是私有仓库）：{validated}",
@@ -188,19 +217,26 @@ class GitOps:
                     details={"url": validated, "stderr": stderr},
                     hint="本项目只支持公开仓库",
                     retryable=False,
-                ) from exc
+                )
             raise InfraError(
                 f"克隆仓库失败：{validated}",
                 code="git_clone_failed",
-                details={"url": validated, "stderr": stderr},
+                details={
+                    "url": validated,
+                    "stderr": stderr,
+                    "returncode": completed.returncode,
+                },
                 retryable=True,
-            ) from exc
-        except Exception as exc:
+            )
+
+        try:
+            repo = Repo(str(target_dir))
+        except (InvalidGitRepositoryError, NoSuchPathError) as exc:
             raise InfraError(
-                f"克隆仓库出现未预期错误：{type(exc).__name__}",
-                code="git_clone_unexpected",
-                details={"url": validated, "error": str(exc)[:500]},
-                retryable=True,
+                f"克隆后目录不是有效 Git 仓库：{target_dir}",
+                code="not_a_git_repo",
+                details={"path": str(target_dir)},
+                retryable=False,
             ) from exc
 
         logger.info("git_clone_ok", url=validated, commit=repo.head.commit.hexsha[:8])
