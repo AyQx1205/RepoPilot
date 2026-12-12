@@ -6,10 +6,10 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import pool
 
-from repopilot.infra.db.base import Base
 from repopilot.infra.db import models  # noqa: F401 - 导入模型以注册到 metadata
+from repopilot.infra.db.base import Base
 
 config = context.config
 

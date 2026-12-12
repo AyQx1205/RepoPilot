@@ -49,6 +49,11 @@ packages = ["src/repopilot"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# migrations/versions/ 是 alembic autogenerate 产物：内容由 alembic 模板决定，
+# 手改会在下次 autogenerate 时被覆盖，因此整体排除出 check 与 format。
+# 处理方式是「修模板」而不是「在生成物上加 noqa」——见 migrations/script.py.mako。
+# 注意 migrations/env.py 是人写的，**不在**排除范围，必须真实通过检查。
+extend-exclude = ["migrations/versions"]
 
 [tool.ruff.lint]
 select = [
